@@ -374,6 +374,8 @@ async function loadCatalog() {
       price_category: m.modelPickerPriceCategory,
       ...(m.id === "auto" && { fusion_tiers: fusionTiers }),
       ...(tiers && { context_tiers: tiers }),
+      ...(pricingOf(m.billing?.tokenPrices) && { pricing: pricingOf(m.billing.tokenPrices) }),
+      ...(pricingOf(m.billing?.tokenPrices?.longContext) && { long_context_pricing: pricingOf({ batchSize: m.billing.tokenPrices.batchSize, ...m.billing.tokenPrices.longContext }) }),
     };
   });
   // Context size (Copilot's "100K / 1M" picker). Hermes shows a "Large context" switch on a model
@@ -389,8 +391,10 @@ async function loadCatalog() {
       ...base, context_tiers: undefined, id: `${base.id}${LONG_CONTEXT_SUFFIX}`, name: `${base.name} (${long.label})`,
       context_window: long.context_window, context_length: long.context_window,
       underlying_model: base.id, context_tier: long.id,
+      ...(base.long_context_pricing && { pricing: base.long_context_pricing }),
     });
   }
+  for (const m of data) delete m.long_context_pricing;
   // OpenAI model pickers (including Hermes) only see top-level model IDs.
   const autoModel = data.find((m) => m.id === "auto");
   if (autoModel) {
@@ -419,6 +423,26 @@ async function loadCatalog() {
 
 // Copilot publishes per-tier prompt budgets in billing.tokenPrices (`longContext` = the 1M tier).
 // Sessions without an explicit tier run on the long tier, so the base model ID keeps that behavior.
+// OpenRouter-style `pricing` (USD per token, as strings) from Copilot's token prices, which are AI
+// units per `batchSize` tokens; 1 AIU = US$0.01. Model pickers (Hermes desktop) show it per million.
+const USD_PER_AIU = 0.01;
+function pricingOf(tp) {
+  if (!tp) return undefined;
+  const input = Number(tp.inputPrice), output = Number(tp.outputPrice);
+  const batchSize = Number(tp.batchSize ?? 1_000_000);
+  if (![input, output, batchSize].every(Number.isFinite) || input < 0 || output < 0 || batchSize <= 0) return undefined;
+  const per = (aiu) => {
+    const value = Number(aiu) * USD_PER_AIU / batchSize;
+    return Number.isFinite(value) && value >= 0 ? String(value) : undefined;
+  };
+  const prompt = per(input), completion = per(output);
+  if (prompt === undefined || completion === undefined) return undefined;
+  const out = { prompt, completion };
+  const read = tp.cacheReadPrice ?? tp.cachePrice;
+  if (read != null && per(read) !== undefined) out.input_cache_read = per(read);
+  if (tp.cacheWritePrice != null && per(tp.cacheWritePrice) !== undefined) out.input_cache_write = per(tp.cacheWritePrice);
+  return out;
+}
 const sizeLabel = (t) => (t >= 850_000 ? `${Math.round(t / 1e6)}M` : `${Math.round(t / 1e3)}K`);
 function contextTiers(m) {
   const tp = m.billing?.tokenPrices, lim = m.capabilities?.limits ?? {};

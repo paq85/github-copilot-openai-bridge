@@ -63,6 +63,26 @@ test("model catalog exposes reasoning efforts and Fusion tiers", async () => {
   assert.equal((await fetch(`${base}/models/nope`)).status, 404);
 });
 
+test("every fixed model exposes its Copilot AIU-derived USD token prices", async () => {
+  const { data } = await (await fetch(`${base}/models`)).json();
+  const dynamic = (m) => m.id === "auto" || m.underlying_model === "auto";
+  const fixed = data.filter((m) => !dynamic(m));
+  assert.ok(fixed.length > 0);
+  for (const model of fixed) {
+    assert.ok(model.pricing, `${model.id} must include pricing`);
+    assert.ok(Number.isFinite(Number(model.pricing.prompt)) && Number(model.pricing.prompt) >= 0);
+    assert.ok(Number.isFinite(Number(model.pricing.completion)) && Number(model.pricing.completion) >= 0);
+  }
+  const longModels = data.filter((m) => m.id.endsWith("-900k") && !dynamic(m));
+  assert.ok(longModels.length > 0, "at least one long-context model should be available");
+  for (const model of longModels) assert.ok(model.pricing, `${model.id} must include its long-tier price`);
+  assert.equal(data.find((m) => m.id === "auto").pricing, undefined,
+    "Auto has no single price because Copilot routes each request");
+  for (const model of data.filter((m) => m.underlying_model === "auto")) {
+    assert.equal(model.pricing, undefined, `${model.id} routes dynamically and has no single price`);
+  }
+});
+
 test("Fusion modes are separate discoverable models", async () => {
   const { data } = await (await fetch(`${base}/models`)).json();
   const auto = data.find((m) => m.id === "auto");

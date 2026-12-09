@@ -272,6 +272,12 @@ return `400`; unreachable or unsupported URLs also return `400`.
 
 ## Cost, context and session info
 
+Every `/v1/models` entry with Copilot token prices also has an OpenRouter-style `pricing` object
+(`prompt`, `completion`, `input_cache_read`, `input_cache_write`: US$ per token as strings, from
+Copilot's AI units per million tokens at 1 AIU = US$0.01), so model pickers can show per-million
+prices. The `-900k` entry carries the long tier's prices. `auto` and Fusion have none: they route
+per request.
+
 The response `usage` also carries `ai_units`: the AI units Copilot billed for that request
 (1 AIU = US$0.01), so clients that price from `usage` can show the cost.
 
