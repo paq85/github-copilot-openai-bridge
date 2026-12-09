@@ -16,6 +16,11 @@ const TOOL_BATCH_MS = 250; // window to collect parallel tool calls from one ass
 // says (claude-* ran with a 200k window under auto). Advertise the smallest real budget so
 // clients compact in time; override when Copilot changes it.
 const AUTO_CONTEXT_WINDOW = Number(process.env.AUTO_CONTEXT_WINDOW ?? 200_000);
+// Fusion tiers that accept the 1M context size, and the window advertised for it. Probed against
+// Copilot: `standard` took a 517k-token prompt with context_tier=long_context (the session limit
+// is 922k); `high` silently dropped the tier and rejected anything over 200k.
+const FUSION_LONG_CONTEXT_TIERS = (process.env.FUSION_LONG_CONTEXT_TIERS ?? "standard").split(",").map((t) => t.trim()).filter(Boolean);
+const FUSION_LONG_CONTEXT_WINDOW = Number(process.env.FUSION_LONG_CONTEXT_WINDOW ?? 900_000);
 // SSE headers are held back this long so early failures (e.g. prompt too long) still get a
 // real HTTP status that clients can classify, instead of a broken 200 stream.
 const STREAM_HEADER_DELAY_MS = Number(process.env.STREAM_HEADER_DELAY_MS ?? 8_000);
@@ -393,6 +398,16 @@ async function loadCatalog() {
         underlying_model: "auto", fusion_tier: tier.id,
         description: tier.description, enabled: autoModel.enabled && tier.enabled,
       });
+      // Context size choice: `<fusion id>-200k` / `<fusion id>-1m`, like the per-model variants.
+      if (FUSION_LONG_CONTEXT_TIERS.includes(tier.id)) {
+        for (const [suffix, label, window, ctxTier] of [["200k", "200K", AUTO_CONTEXT_WINDOW, "default"], ["1m", "1M", FUSION_LONG_CONTEXT_WINDOW, "long_context"]]) {
+          const variant = data.find((m) => m.id === id);
+          data.push({
+            ...variant, id: `${id}-${suffix}`, name: `${variant.name} (${label})`,
+            context_window: window, context_length: window, context_tier: ctxTier,
+          });
+        }
+      }
     }
   }
   catalogCache = { at: Date.now(), value: { data, fusionTiers } };

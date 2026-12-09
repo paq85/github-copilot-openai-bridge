@@ -75,7 +75,15 @@ These entries inherit Auto's context budget and capabilities and include
 model entries; additional enabled tiers use `fusion-<tier>` (e.g. `fusion-max`).
 The catalog is cached for 5 minutes.
 
-Because Fusion routes per request, every Fusion tier advertises the same
+Fusion tiers that accept the 1M context size also get explicit size variants
+(`FUSION_LONG_CONTEXT_TIERS`, default `standard`): `fusion-200k` (`context_tier: default`,
+window `AUTO_CONTEXT_WINDOW`) and `fusion-1m` (`context_tier: long_context`, window
+`FUSION_LONG_CONTEXT_WINDOW`, default 900000). Probed 2026-12-09: Fusion Standard took a
+542k-token prompt with `fusion-1m`; Fusion High ignores the tier and rejects prompts over 200k,
+so it has no 1M variant. Plain `fusion` / `fusion-high` stay at the conservative window
+(`fusion-200k` can still hit a 272k per-request limit on the GPT route, as before).
+
+Because Fusion routes per request, every Fusion tier without a size variant advertises the same
 conservative window as `auto` (see [Context windows of `auto` and Fusion](#context-windows-of-auto-and-fusion)),
 not the window of the model it may route to.
 
@@ -127,6 +135,8 @@ Fusion tiers (see [Context windows of `auto` and Fusion](#context-windows-of-aut
 | `DEFAULT_MODEL`  | `auto`  | Model used when a request omits `model`       |
 | `BRIDGE_API_KEY` | unset   | If set, requires `Authorization: Bearer <key>` |
 | `AUTO_CONTEXT_WINDOW` | `200000` | Window advertised for `auto` and Fusion tiers (smallest runtime budget seen; see [Context windows of `auto` and Fusion](#context-windows-of-auto-and-fusion)) |
+| `FUSION_LONG_CONTEXT_TIERS` | `standard` | Comma-separated Fusion tier ids that get `-200k` / `-1m` variants |
+| `FUSION_LONG_CONTEXT_WINDOW` | `900000` | Window advertised for `fusion-1m` (Copilot reported a 922k session limit) |
 | `STREAM_HEADER_DELAY_MS` | `8000` | Delay before SSE headers, so early errors return a real HTTP status |
 | `IDLE_EXIT_MS`   | `0`     | Exit after this idle time (`0` = never); the Hermes plugin uses it so one bridge serves several Hermes processes |
 | `SESSION_TTL_MS` | `3600000` | Idle time before a session is discarded     |
