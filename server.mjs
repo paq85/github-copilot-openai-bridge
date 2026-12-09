@@ -632,6 +632,9 @@ async function chat(req, res) {
     const usage = {
       prompt_tokens: cur.prompt_tokens, completion_tokens: cur.completion_tokens, total_tokens: cur.prompt_tokens + cur.completion_tokens,
       prompt_tokens_details: { cached_tokens: cur.cached_tokens },
+      // Copilot's billed AI units for this request (1 AIU = US$0.01); clients that price from
+      // `usage` (Hermes) read it here, since `x_copilot` is not part of the usage object.
+      ai_units: cur.nano_aiu / 1e9,
     };
     const ms = Date.now() - started;
     const x_copilot = {

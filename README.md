@@ -272,6 +272,9 @@ return `400`; unreachable or unsupported URLs also return `400`.
 
 ## Cost, context and session info
 
+The response `usage` also carries `ai_units`: the AI units Copilot billed for that request
+(1 AIU = US$0.01), so clients that price from `usage` can show the cost.
+
 Every response carries an `x_copilot` object (also on the final streamed chunk):
 
 ```jsonc
