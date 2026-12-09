@@ -9,6 +9,8 @@ const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS ?? 60 * 60 * 1000);
 const TURN_TIMEOUT_MS = Number(process.env.TURN_TIMEOUT_MS ?? 600_000);
 const KNOWN_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const CONTEXT_TIERS = ["default", "long_context"];
+// Hermes folds `<model>-900k` into a "Large context" switch on `<model>`; no other suffix gets one.
+const LONG_CONTEXT_SUFFIX = "-900k";
 const BUSY_WAIT_MS = Number(process.env.BUSY_WAIT_MS ?? 30_000);
 const EMIT_REASONING = !/^(0|false|no|off)$/i.test(process.env.EMIT_REASONING ?? "");
 const TOOL_BATCH_MS = 250; // window to collect parallel tool calls from one assistant message
@@ -374,18 +376,20 @@ async function loadCatalog() {
       ...(tiers && { context_tiers: tiers }),
     };
   });
-  // Context size (Copilot's "100K / 1M" picker): clients without a picker (Hermes) choose it
-  // through the model ID, so each tier is also listed as `<model>-<size>`, e.g. claude-haiku-5.5-1m.
-  for (const base of [...data]) {
-    for (const tier of base.context_tiers ?? []) {
-      if (data.some((m) => m.id === tier.model)) continue;
-      const { context_tiers, ...rest } = base;
-      data.push({
-        ...rest, id: tier.model, name: `${base.name} (${tier.label})`,
-        context_window: tier.context_window, context_length: tier.context_window,
-        underlying_model: base.id, context_tier: tier.id,
-      });
-    }
+  // Context size (Copilot's "100K / 1M" picker). Hermes shows a "Large context" switch on a model
+  // whose provider also lists `<model>-900k` (the suffix is fixed by Hermes, whatever the real
+  // window), so a model with a size choice is listed as two entries instead of one per size:
+  // the base ID runs the default (smaller) tier, `<model>-900k` the long tier.
+  for (const base of data) {
+    const [small, long] = base.context_tiers ?? [];
+    if (!small || !long) continue;
+    base.context_window = base.context_length = small.context_window;
+    base.context_tier = small.id;
+    data.push({
+      ...base, context_tiers: undefined, id: `${base.id}${LONG_CONTEXT_SUFFIX}`, name: `${base.name} (${long.label})`,
+      context_window: long.context_window, context_length: long.context_window,
+      underlying_model: base.id, context_tier: long.id,
+    });
   }
   // OpenAI model pickers (including Hermes) only see top-level model IDs.
   const autoModel = data.find((m) => m.id === "auto");
@@ -398,15 +402,14 @@ async function loadCatalog() {
         underlying_model: "auto", fusion_tier: tier.id,
         description: tier.description, enabled: autoModel.enabled && tier.enabled,
       });
-      // Context size choice: `<fusion id>-200k` / `<fusion id>-1m`, like the per-model variants.
+      // Context size choice: `<fusion id>-900k` is the long tier; the plain id stays on the default one.
       if (FUSION_LONG_CONTEXT_TIERS.includes(tier.id)) {
-        for (const [suffix, label, window, ctxTier] of [["200k", "200K", AUTO_CONTEXT_WINDOW, "default"], ["1m", "1M", FUSION_LONG_CONTEXT_WINDOW, "long_context"]]) {
-          const variant = data.find((m) => m.id === id);
-          data.push({
-            ...variant, id: `${id}-${suffix}`, name: `${variant.name} (${label})`,
-            context_window: window, context_length: window, context_tier: ctxTier,
-          });
-        }
+        const variant = data.find((m) => m.id === id);
+        variant.context_tier = "default"; // switch off = the default tier, as for the per-model entries
+        data.push({
+          ...variant, id: `${id}${LONG_CONTEXT_SUFFIX}`, name: `${variant.name} (${sizeLabel(FUSION_LONG_CONTEXT_WINDOW)})`,
+          context_window: FUSION_LONG_CONTEXT_WINDOW, context_length: FUSION_LONG_CONTEXT_WINDOW, context_tier: "long_context",
+        });
       }
     }
   }
@@ -429,7 +432,7 @@ function contextTiers(m) {
   return [
     { id: "default", context_window: small, label: sizeLabel(small) },
     { id: "long_context", context_window: Math.min(longPrompt, room), label: sizeLabel(longPrompt) },
-  ].map((t) => ({ ...t, model: `${m.id}-${t.label.toLowerCase()}` }));
+  ].map((t) => ({ ...t, model: t.id === "default" ? m.id : `${m.id}${LONG_CONTEXT_SUFFIX}` }));
 }
 
 async function models(res, id) {
@@ -439,6 +442,18 @@ async function models(res, id) {
     return m ? json(res, 200, m) : err(res, 404, `Model '${id}' not found`);
   }
   json(res, 200, { object: "list", data });
+}
+
+// IDs from 1.1.x (`<model>-100k`/`-200k`/`-272k`/`-1m`, `fusion-200k`/`fusion-1m`) are no longer
+// listed but still accepted, so saved picks and running chats keep working: a size label that
+// matches the long tier maps to `<model>-900k`, any other size label to the base (default tier).
+function legacyModel(data, model) {
+  const m = /^(.+)-(\d+)([km])$/.exec(model);
+  if (!m || model.endsWith(LONG_CONTEXT_SUFFIX)) return undefined;
+  const base = data.find((x) => x.id === m[1]);
+  if (!base) return undefined;
+  const long = data.find((x) => x.id === `${m[1]}${LONG_CONTEXT_SUFFIX}`);
+  return m[3] === "m" ? long : base.context_tier || long ? base : undefined;
 }
 
 // ---------- chat completions ----------
@@ -456,11 +471,12 @@ async function chat(req, res) {
   let fusionTier = body.fusion_tier ?? undefined;
   let contextTier = body.context_tier ?? undefined;
   let backendModel = model;
-  if (effort !== undefined || fusionTier !== undefined || contextTier !== undefined || model === "fusion" || model.startsWith("fusion-") || /-\d+[km]$/.test(model)) {
-    const { data, fusionTiers } = await catalog();
-    const info = data.find((m) => m.id === model);
-    if (!info) return err(res, 404, `Model '${model}' not found`);
-    if (info.underlying_model) {
+  const explicit = effort !== undefined || fusionTier !== undefined || contextTier !== undefined || model === "fusion" || model.startsWith("fusion-") || /-\d+[km]$/.test(model);
+  const { data, fusionTiers } = await catalog();
+  const info = data.find((m) => m.id === model) ?? legacyModel(data, model);
+  if (!info && explicit) return err(res, 404, `Model '${model}' not found`);
+  if (info) {
+    if (info.underlying_model || info.context_tier) {
       if (!info.enabled) return err(res, 400, `Model '${model}' is disabled`);
       if (info.fusion_tier) {
         if (fusionTier !== undefined && fusionTier !== info.fusion_tier)
@@ -472,7 +488,7 @@ async function chat(req, res) {
           return err(res, 400, `Model '${model}' requires context_tier '${info.context_tier}'`);
         contextTier = info.context_tier;
       }
-      backendModel = info.underlying_model;
+      backendModel = info.underlying_model ?? info.id;
     }
     if (contextTier !== undefined && !CONTEXT_TIERS.includes(contextTier))
       return err(res, 400, `invalid context_tier '${contextTier}'; expected one of: ${CONTEXT_TIERS.join(", ")}`);

@@ -8,8 +8,8 @@ await new Promise((r) => { const t = setInterval(() => { if (logs.includes("Open
 // 1) port race: second instance must exit 3 quickly
 const p2 = start(); const code = await new Promise((r) => p2.on("exit", r)); assert.equal(code, 3); console.log("race: second instance exit", code);
 const tools = [{ type: "function", function: { name: "get_word", description: "Returns the secret word", parameters: { type: "object", properties: {} } } }];
-async function call(messages, stream = true) {
-  const r = await fetch(`${base}/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "fusion", messages, tools, stream }) });
+async function call(messages, stream = true, model = "fusion") {
+  const r = await fetch(`${base}/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model, messages, tools, stream }) });
   if (!stream || r.status !== 200) return { status: r.status, body: await r.text(), reused: r.headers.get("x-copilot-session-reused") };
   let content = "", calls = [], finish = null, error = null;
   for (const line of (await r.text()).split("\n")) {
@@ -37,8 +37,9 @@ async function convo(tag) {
 }
 // 2) three parallel conversations
 const res = await Promise.all(["A", "B", "C"].map(convo)); console.log(res.join("\n"));
-// 3) oversized prompt must be a real HTTP error, not an empty 200 stream
+// 3) oversized prompt must be a real HTTP error, not an empty 200 stream. Fusion Standard now takes
+// ~1M on either tier, so use Fusion High, which still rejects prompts over 200k.
 const big = "word ".repeat(260_000);
-const o = await call([{ role: "user", content: big }]); console.log("oversize:", o.status, String(o.body ?? o.error?.message).slice(0, 160));
+const o = await call([{ role: "user", content: big }], true, "fusion-high"); console.log("oversize:", o.status, String(o.body ?? o.error?.message).slice(0, 160));
 assert.equal(o.status, 400); assert.match(o.body, /context_length_exceeded/);
 p1.kill(); console.log("ALL OK"); process.exit(0);

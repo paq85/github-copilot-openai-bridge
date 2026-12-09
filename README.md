@@ -75,13 +75,14 @@ These entries inherit Auto's context budget and capabilities and include
 model entries; additional enabled tiers use `fusion-<tier>` (e.g. `fusion-max`).
 The catalog is cached for 5 minutes.
 
-Fusion tiers that accept the 1M context size also get explicit size variants
-(`FUSION_LONG_CONTEXT_TIERS`, default `standard`): `fusion-200k` (`context_tier: default`,
-window `AUTO_CONTEXT_WINDOW`) and `fusion-1m` (`context_tier: long_context`, window
-`FUSION_LONG_CONTEXT_WINDOW`, default 900000). Probed 2026-12-09: Fusion Standard took a
-542k-token prompt with `fusion-1m`; Fusion High ignores the tier and rejects prompts over 200k,
-so it has no 1M variant. Plain `fusion` / `fusion-high` stay at the conservative window
-(`fusion-200k` can still hit a 272k per-request limit on the GPT route, as before).
+Fusion tiers that accept the 1M context size also get a `-900k` entry
+(`FUSION_LONG_CONTEXT_TIERS`, default `standard`): `fusion-900k` (`context_tier:
+long_context`, window `FUSION_LONG_CONTEXT_WINDOW`, default 900000); plain `fusion`
+stays on the conservative window. Probed 2026-12-09: Fusion Standard took a 542k-token
+prompt on the long tier; Fusion High ignores the tier and rejects prompts over 200k,
+so it has no `-900k`. Plain `fusion` pins the default tier, but on 2026-12-09 Copilot
+reported the same 922k session limit for both, so for Fusion the switch mainly changes the
+window clients plan against.
 
 Because Fusion routes per request, every Fusion tier without a size variant advertises the same
 conservative window as `auto` (see [Context windows of `auto` and Fusion](#context-windows-of-auto-and-fusion)),
@@ -94,21 +95,23 @@ toggle, e.g. Claude Haiku 5.5: 100K or 1M). The two sizes are Copilot's
 `default` and `long_context` tiers, and the long one usually costs more per
 token (see `billing.tokenPrices.longContext` in Copilot's catalog).
 
-Most OpenAI clients (Hermes Agent among them) have no context-size control, so every model that
-offers the choice is also listed once per size, as its own model:
+Hermes Agent has no context-size control of its own, but its model picker shows a
+"Large context" switch on any model whose provider also lists `<model>-900k`. The
+suffix is fixed by Hermes (whatever the real window), so a model with a size choice
+is listed twice:
 
 | Model ID | `context_length` | Copilot session |
 | --- | --- | --- |
-| `claude-haiku-5.5` | catalog window | no explicit tier (Copilot uses the long tier) |
-| `claude-haiku-5.5-100k` | `100000` | `contextTier: default` |
-| `claude-haiku-5.5-1m` | `872000` | `contextTier: long_context` |
+| `claude-haiku-5.5` | default tier (`100000`) | `contextTier: default` |
+| `claude-haiku-5.5-900k` | long tier (`872000`) | `contextTier: long_context` |
 
-The suffix is the size Copilot shows (`-100k`, `-200k`, `-272k`, `-1m`), so the
-list depends on your account's catalog. Each variant advertises the prompt
-budget Copilot actually enforces for that tier, so clients compact at the right
-point, and carries `underlying_model` and `context_tier`. The base entry lists
-its sizes in `context_tiers: [{id, context_window, label, model}]`. Models with
-one size (and `auto` / Fusion) get no variants.
+Each entry advertises the prompt budget Copilot enforces for that tier, so clients
+compact at the right point; the `-900k` entry carries `underlying_model` and
+`context_tier`. The base entry lists its sizes in `context_tiers: [{id,
+context_window, label, model}]`. Models with one size (and `auto`) get no `-900k`.
+
+IDs from 1.1.x (`<model>-100k` / `-200k` / `-272k` / `-1m`, `fusion-200k`, `fusion-1m`) are
+no longer listed but still accepted: `-1m` runs as `<model>-900k`, the others as the base ID.
 
 With any OpenAI client you can also keep the base ID and send
 `"context_tier": "default"` or `"long_context"`. A tier that conflicts with a
@@ -135,8 +138,8 @@ Fusion tiers (see [Context windows of `auto` and Fusion](#context-windows-of-aut
 | `DEFAULT_MODEL`  | `auto`  | Model used when a request omits `model`       |
 | `BRIDGE_API_KEY` | unset   | If set, requires `Authorization: Bearer <key>` |
 | `AUTO_CONTEXT_WINDOW` | `200000` | Window advertised for `auto` and Fusion tiers (smallest runtime budget seen; see [Context windows of `auto` and Fusion](#context-windows-of-auto-and-fusion)) |
-| `FUSION_LONG_CONTEXT_TIERS` | `standard` | Comma-separated Fusion tier ids that get `-200k` / `-1m` variants |
-| `FUSION_LONG_CONTEXT_WINDOW` | `900000` | Window advertised for `fusion-1m` (Copilot reported a 922k session limit) |
+| `FUSION_LONG_CONTEXT_TIERS` | `standard` | Comma-separated Fusion tier ids that get a `-900k` variant |
+| `FUSION_LONG_CONTEXT_WINDOW` | `900000` | Window advertised for `fusion-900k` (Copilot reported a 922k session limit) |
 | `STREAM_HEADER_DELAY_MS` | `8000` | Delay before SSE headers, so early errors return a real HTTP status |
 | `IDLE_EXIT_MS`   | `0`     | Exit after this idle time (`0` = never); the Hermes plugin uses it so one bridge serves several Hermes processes |
 | `SESSION_TTL_MS` | `3600000` | Idle time before a session is discarded     |
@@ -229,7 +232,7 @@ What makes this work for agents:
 - **One session per conversation** with prompt-cache reuse (below).
 - **Context size.** `/v1/models` reports `context_length` / `context_window`
   per model. To choose the context size in a client without a size control, pick a size variant such as
-  `claude-haiku-5.5-100k` or `claude-haiku-5.5-1m` (see
+  `claude-haiku-5.5-900k` (see
   [Context size](#context-size-100k--1m)). `auto` and Fusion tiers get `AUTO_CONTEXT_WINDOW` (the smallest
   window Copilot enforces across the models they may route to; see
   [Context windows of `auto` and Fusion](#context-windows-of-auto-and-fusion)).

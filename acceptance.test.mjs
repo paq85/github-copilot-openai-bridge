@@ -113,8 +113,10 @@ test("context size variants are listed and pin the Copilot context tier", async 
   const sizes = {};
   for (const tier of baseModel.context_tiers) {
     const v = data.find((m) => m.id === tier.model);
-    assert.ok(v, `${tier.model} must be listed as its own model`);
-    assert.equal(v.underlying_model, baseModel.id);
+    assert.ok(v, `${tier.model} must be listed`);
+    // Hermes folds `<model>-900k` into a "Large context" switch: the base id is the default tier.
+    assert.equal(v.id, tier.id === "default" ? baseModel.id : `${baseModel.id}-900k`);
+    if (tier.id !== "default") assert.equal(v.underlying_model, baseModel.id);
     assert.equal(v.context_tier, tier.id);
     assert.equal(v.context_length, tier.context_window);
     const r = await chat([{ role: "user", content: "Reply only OK." }], { model: v.id });
@@ -131,6 +133,12 @@ test("context size variants are listed and pin the Copilot context tier", async 
   assert.equal((await post({ model: baseModel.context_tiers[1].model, context_tier: "default" })).status, 400);
   assert.equal((await post({ model: baseModel.id, context_tier: "huge" })).status, 400);
   assert.equal((await post({ model: "auto", context_tier: "long_context" })).status, 400);
+  // 1.1.x size IDs are no longer listed but still run on the matching tier.
+  for (const [legacy, tierId] of [[`${baseModel.id}-1m`, "long_context"], [`${baseModel.id}-100k`, "default"]]) {
+    assert.ok(!data.some((m) => m.id === legacy), `${legacy} must not be listed`);
+    const r = await chat([{ role: "user", content: "Reply only OK." }], { model: legacy });
+    assert.equal((await (await fetch(`${base}/sessions/${r.sessionId}`)).json()).context_tier, tierId);
+  }
 });
 
 test("reasoning_effort and fusion_tier are validated and applied", async () => {
