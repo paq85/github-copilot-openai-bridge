@@ -296,9 +296,14 @@ async function createEntry({ model, backendModel = model, system, opts, effort, 
       entry.actualModel = d.model ?? entry.actualModel;
       for (const t of [entry.totals, entry.cur]) {
         t.api_calls++;
-        t.prompt_tokens += (d.inputTokens ?? 0) + cached;
+        // inputTokens already includes the cache reads (in - cached == the session's window reading).
+        t.prompt_tokens += d.inputTokens ?? 0;
         t.completion_tokens += d.outputTokens ?? 0;
         t.cached_tokens += cached;
+        // One request can make several upstream calls (Fusion routing, internal steps), so the sums
+        // are billing totals, not a context size; the latest call is the fallback context size.
+        t.last_prompt_tokens = d.inputTokens ?? 0;
+        t.last_cached_tokens = cached;
         t.nano_aiu += d.copilotUsage?.totalNanoAiu ?? 0;
         t.cost_multiplier += d.cost ?? 0;
       }
@@ -653,9 +658,13 @@ async function chat(req, res) {
     entry.totals.requests++;
 
     const cur = entry.cur;
+    // Report how full the context window is, not the billed sum: one request can make several
+    // upstream calls (Fusion routing, internal steps), and Hermes sizes compaction from
+    // usage.prompt_tokens. Copilot's own window reading wins; else the latest upstream call.
+    const promptTokens = entry.context?.currentTokens || (cur.last_prompt_tokens ?? cur.prompt_tokens);
     const usage = {
-      prompt_tokens: cur.prompt_tokens, completion_tokens: cur.completion_tokens, total_tokens: cur.prompt_tokens + cur.completion_tokens,
-      prompt_tokens_details: { cached_tokens: cur.cached_tokens },
+      prompt_tokens: promptTokens, completion_tokens: cur.completion_tokens, total_tokens: promptTokens + cur.completion_tokens,
+      prompt_tokens_details: { cached_tokens: Math.min(cur.last_cached_tokens ?? cur.cached_tokens, promptTokens) },
       // Copilot's billed AI units for this request (1 AIU = US$0.01); clients that price from
       // `usage` (Hermes) read it here, since `x_copilot` is not part of the usage object.
       ai_units: cur.nano_aiu / 1e9,

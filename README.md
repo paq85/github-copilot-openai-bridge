@@ -183,6 +183,12 @@ prompt cache are reused rather than rebuilt from a replayed transcript.
 `prompt_tokens_details.cached_tokens` (tokens served from the prompt cache). For
 streams, set `stream_options: {"include_usage": true}` to get a final usage chunk.
 
+`usage.prompt_tokens` is how full the context window is after the request
+(Copilot's own window reading), not the billed sum. One request can make several
+upstream calls (Fusion routing, internal steps); reporting their sum made clients
+that size compaction from `prompt_tokens` (Hermes) compact far too early. Billed
+totals stay in `x_copilot.request.tokens` and `usage.ai_units`.
+
 ## Context windows of `auto` and Fusion
 
 Fusion tiers (`fusion`, `fusion-high`, `fusion-max`) and `auto` route **each
