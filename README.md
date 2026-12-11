@@ -146,6 +146,7 @@ Fusion tiers (see [Context windows of `auto` and Fusion](#context-windows-of-aut
 | `BUSY_WAIT_MS`   | `30000` | How long a follow-up waits for its session to finish a previous request |
 | `TURN_TIMEOUT_MS`| `600000`| Max time for one Copilot turn                 |
 | `EMIT_REASONING` | `1`     | Set `0` to hide model thinking (`reasoning_content`) |
+| `SDK_COMPACTION` | `0`     | Set `1` to let Copilot compact sessions itself (see [Context compaction](#context-compaction)) |
 
 The server binds to `127.0.0.1` only.
 
@@ -188,6 +189,29 @@ streams, set `stream_options: {"include_usage": true}` to get a final usage chun
 upstream calls (Fusion routing, internal steps); reporting their sum made clients
 that size compaction from `prompt_tokens` (Hermes) compact far too early. Billed
 totals stay in `x_copilot.request.tokens` and `usage.ai_units`.
+
+## Context compaction
+
+The client owns the conversation: it resends its whole transcript on every
+request, so it is also the one that compacts it. The bridge therefore turns
+Copilot's own compaction (the SDK's "infinite sessions") off. Otherwise Copilot
+would summarize the session behind the client's back: `usage.prompt_tokens`
+would drop while the client's transcript keeps growing, the client would compact
+too late, and the next replay into a new session would overflow.
+
+`infiniteSessions: { enabled: false }` alone does not stop the runtime from
+compacting (probed with SDK 1.0.34), so the bridge also sets both compaction
+thresholds to `1`. When a prompt no longer fits (the client compacted too late,
+or Fusion routed the turn to a model with a smaller window), Copilot would still
+compact before answering; the bridge stops that, drops the session and answers
+the OpenAI way: HTTP 400, `code: "context_length_exceeded"`, "This model's
+maximum context length is N tokens...". Clients such as Hermes then compact
+their transcript and retry, which starts a fresh session. The console logs each
+of these (`prompt exceeds the window ... the client compacts`).
+
+Set `SDK_COMPACTION=1` for clients that never compact; Copilot then compacts
+sessions itself (in the background from 80% of the window) and the bridge only
+logs it.
 
 ## Context windows of `auto` and Fusion
 

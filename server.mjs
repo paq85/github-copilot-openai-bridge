@@ -29,6 +29,15 @@ const STREAM_HEADER_DELAY_MS = Number(process.env.STREAM_HEADER_DELAY_MS ?? 8_00
 // Exit after this long without any HTTP request (0 = never). The Hermes plugin sets it so a
 // bridge shared by several Hermes processes outlives whichever process started it.
 const IDLE_EXIT_MS = Number(process.env.IDLE_EXIT_MS ?? 0);
+// Context compaction belongs to the client: it owns the transcript and sends it whole on every
+// request, so a Copilot-side summary would leave the two histories out of step. Off by default;
+// `SDK_COMPACTION=1` restores Copilot's infinite sessions (useful for clients that never compact).
+const SDK_COMPACTION = /^(1|true|yes|on)$/i.test(process.env.SDK_COMPACTION ?? "");
+// `infiniteSessions.enabled: false` alone does not stop the runtime from compacting (probed with
+// SDK 1.0.34): thresholds of 1 stop the background compaction at 80% and the turn block at 95%.
+// What remains is the compaction the runtime forces once a prompt no longer fits; the bridge
+// aborts that turn and returns context_length_exceeded instead (see onCompactionStart).
+const INFINITE_SESSIONS_OFF = { enabled: false, backgroundCompactionThreshold: 1, bufferExhaustionThreshold: 1 };
 
 // ---------- logging ----------
 const tty = process.stdout.isTTY && !process.env.NO_COLOR;
@@ -231,6 +240,25 @@ function startTurn(entry, prompt, attachments = []) {
   );
   return t;
 }
+// With SDK_COMPACTION off, a compaction that starts anyway is stopped: a background one is
+// cancelled; a turn-blocking one (the prompt no longer fits the window of the model Copilot
+// routed to) aborts the turn and fails the request with Copilot's own "prompt budget" wording,
+// which the HTTP layer turns into an OpenAI context_length_exceeded error so the client compacts.
+// The failed turn drops the session; the client's compacted transcript starts a new one.
+function onCompactionStart(entry, d = {}) {
+  const sid = short(entry.session.sessionId), size = `${n(d.currentTokens)}/${n(d.tokenLimit)} tokens`;
+  if (SDK_COMPACTION) return log(dim(`  Copilot compacting session ${sid} (${d.execution ?? "?"}, ${size})`));
+  if (d.execution === "background") {
+    log(dim(`  cancelling Copilot's background compaction in session ${sid} (${size})`));
+    entry.session.rpc.history.cancelBackgroundCompaction().catch((e) => log(red(`  cancel failed: ${e?.message ?? e}`)));
+    return;
+  }
+  log(yellow(`  prompt exceeds the window in session ${sid} (${size}); stopping Copilot's compaction, the client compacts`));
+  emit(entry, { type: "error", error: Object.assign(new Error(
+    `Request exceeds the model's prompt budget (${d.currentTokens} tokens; limit ${d.tokenLimit}). The bridge leaves compaction to the client.`,
+  ), { status: 400 }) });
+  entry.session.abort().catch(() => {});
+}
 function emit(entry, outcome) {
   const t = entry.turn;
   if (!t) return;
@@ -285,9 +313,17 @@ async function createEntry({ model, backendModel = model, system, opts, effort, 
     // Only the client's own tools are exposed; Copilot's built-in shell/file tools stay off.
     availableTools: ["custom:*"],
     ...(system && { systemMessage: { mode: "replace", content: system } }),
+    ...(!SDK_COMPACTION && { infiniteSessions: INFINITE_SESSIONS_OFF }),
   });
   entry.session.on((e) => {
-    if (e.type === "assistant.message_delta") entry.onDelta?.(e.data.deltaContent);
+    if (e.type === "session.compaction_start") onCompactionStart(entry, e.data);
+    else if (e.type === "session.compaction_complete") {
+      const d = e.data;
+      log(dim(`  Copilot compaction ${d.outcome ?? (d.success ? "applied" : "failed")} in session ${short(entry.session.sessionId)}${d.messagesRemoved ? ` (${d.messagesRemoved} messages summarized)` : ""}`));
+    } else if (e.type === "session.truncation") {
+      const d = e.data;
+      log(yellow(`  Copilot truncated session ${short(entry.session.sessionId)}: ${d.messagesRemovedDuringTruncation} messages, ${n(d.tokensRemovedDuringTruncation)} tokens`));
+    } else if (e.type === "assistant.message_delta") entry.onDelta?.(e.data.deltaContent);
     else if (e.type === "assistant.reasoning_delta") entry.onReasoning?.(e.data.reasoningId, e.data.deltaContent, false);
     else if (e.type === "assistant.reasoning") entry.onReasoning?.(e.data.reasoningId, e.data.content, true);
     else if (e.type === "session.usage_info") entry.context = e.data;
