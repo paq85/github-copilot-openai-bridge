@@ -1,7 +1,9 @@
 import http from "node:http";
 import { randomUUID, createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { CopilotClient, approveAll, defineTool } from "@github/copilot-sdk";
 
+const VERSION = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
 const PORT = Number(process.env.PORT ?? 8787);
 const API_KEY = process.env.BRIDGE_API_KEY; // optional bearer token
 const DEFAULT_MODEL = process.env.DEFAULT_MODEL ?? "auto";
@@ -47,6 +49,11 @@ const log = (...a) => console.log(dim(new Date().toISOString().slice(11, 23)), .
 const n = (x) => Math.round(x ?? 0).toLocaleString("en-US");
 const aiu = (x) => (x ?? 0).toFixed(4);
 const short = (id) => id.slice(0, 8);
+// A client's stable conversation id (Hermes sends its session id), as body `session_key` or header
+// `x-session-key`. Keyed requests only continue sessions with the same key, so conversations whose
+// first messages look alike never share a Copilot session and every mismatch is explained for the
+// right session. Requests without one keep matching on history alone.
+const sessionKey = (v) => (typeof v === "string" ? v.trim().slice(0, 200) : "");
 
 const client = new CopilotClient();
 // Started after the port is bound (see bottom), so a second instance racing for the same port
@@ -140,16 +147,24 @@ const entries = [];
 const newTotals = () => ({ requests: 0, api_calls: 0, prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, nano_aiu: 0, cost_multiplier: 0 });
 
 // Why entry `e` can't continue this request (null = it can). Used for matching and for logging.
+const clip = (s) => JSON.stringify(s.length > 60 ? `${s.slice(0, 57)}...` : s);
+function systemDiff(a, b) {
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  const from = Math.max(0, i - 20);
+  return `system prompt changed (${n(a.length)} -> ${n(b.length)} chars, first difference at char ${n(i)}: ${clip(a.slice(from, i + 40))} -> ${clip(b.slice(from, i + 40))})`;
+}
+const callList = (calls) => `[${calls.map((c) => `${(c.id ?? "").slice(-12)}:${c.name}`).join(", ")}]`;
 function mismatch(e, model, system, convo, opts) {
   if (e.model !== model) return "model differs";
-  if (e.system !== system) return "system prompt changed";
+  if (e.system !== system) return systemDiff(e.system, system);
   if (e.opts !== opts) return "tools/reasoning options changed";
   if (e.history.length >= convo.length) return `history not longer than session (${convo.length} <= ${e.history.length})`;
   const at = e.history.findIndex((m, i) => !sameMsg(m, convo[i]));
   if (at >= 0) {
     const a = e.history[at], b = convo[at];
-    const what = a.role !== b.role ? "role" : a.toolCallId !== b.toolCallId ? "tool_call_id"
-      : a.calls.length || b.calls.length ? "tool call ids" : sigs(a) !== sigs(b) ? "images" : `content ${a.content.length}->${b.content.length} chars`;
+    const what = a.role !== b.role ? "role" : a.toolCallId !== b.toolCallId ? `tool_call_id ${a.toolCallId.slice(-12)} -> ${b.toolCallId.slice(-12)}`
+      : a.calls.length || b.calls.length ? `tool call ids: session has ${callList(a.calls)}, request has ${callList(b.calls)}` : sigs(a) !== sigs(b) ? "images" : `content ${a.content.length}->${b.content.length} chars`;
     return `history diverges at message #${at} (${a.role} vs ${b.role}: ${what})`;
   }
   const rest = convo.slice(e.history.length);
@@ -163,9 +178,10 @@ function mismatch(e, model, system, convo, opts) {
   return null;
 }
 
-function findEntry(model, system, convo, opts) {
+function findEntry(model, system, convo, opts, key) {
   let best, closest, reason, busy = false;
   for (const e of entries) {
+    if ((e.key ?? "") !== key) continue; // keyed requests only match their own conversation
     const why = mismatch(e, model, system, convo, opts);
     if (!why) { if (!best || e.history.length > best.history.length) best = e; continue; }
     if (why === "busy") busy = true;
@@ -176,10 +192,10 @@ function findEntry(model, system, convo, opts) {
 }
 
 // If the matching session is still finishing a previous request, wait for it instead of forking.
-async function acquireEntry(model, system, convo, opts) {
+async function acquireEntry(model, system, convo, opts, key) {
   const deadline = Date.now() + BUSY_WAIT_MS;
   for (;;) {
-    const r = findEntry(model, system, convo, opts);
+    const r = findEntry(model, system, convo, opts, key);
     if (r.entry || !r.busy || Date.now() > deadline) return r;
     await new Promise((ok) => setTimeout(ok, 100));
   }
@@ -215,6 +231,7 @@ const totalsOut = (t) => ({
 });
 const sessionInfo = (e) => ({
   id: e.session.sessionId,
+  ...(e.key && { session_key: e.key }),
   model: e.model,
   actual_model: e.actualModel,
   reasoning_effort: e.effort,
@@ -296,9 +313,9 @@ function toolsFromRequest(entry, tools) {
     );
 }
 
-async function createEntry({ model, backendModel = model, system, opts, effort, fusionTier, contextTier, tools }) {
+async function createEntry({ model, backendModel = model, system, opts, effort, fusionTier, contextTier, tools, key = "" }) {
   const entry = {
-    model, system, opts, effort, fusionTier, contextTier,
+    model, system, opts, effort, fusionTier, contextTier, key,
     history: [], busy: false, createdAt: Date.now(), lastUsed: Date.now(),
     pending: new Map(), issued: [], turn: null, onDelta: null,
     totals: newTotals(), cur: newTotals(), context: null, actualModel: undefined,
@@ -527,6 +544,7 @@ async function chat(req, res) {
   const body = await readBody(req);
   if (!Array.isArray(body.messages)) return err(res, 400, "'messages' is required");
   const model = body.model ?? DEFAULT_MODEL;
+  const key = sessionKey(body.session_key ?? req.headers["x-session-key"]);
   const { system, convo } = splitMessages(body.messages);
   if (!convo.length) return err(res, 400, "at least one non-system message is required");
 
@@ -581,7 +599,7 @@ async function chat(req, res) {
     choices: [{ index: 0, delta, finish_reason: finish }], ...extra,
   });
 
-  const found = await acquireEntry(model, system, convo, opts);
+  const found = await acquireEntry(model, system, convo, opts, key);
   let entry = found.entry;
   const reused = !!entry;
   if (entry) entry.busy = true; // claim immediately so a concurrent request can't take it too
@@ -598,20 +616,29 @@ async function chat(req, res) {
     }
     // Resolve images before creating a session so bad URLs fail fast with a 400.
     turn = toolResults.length ? null : await buildTurn(toSend);
-    entry ??= await createEntry({ model, backendModel, system, opts, effort, fusionTier, contextTier, tools });
+    entry ??= await createEntry({ model, backendModel, system, opts, effort, fusionTier, contextTier, tools, key });
   } catch (e) {
     if (entry) entry.busy = false;
     throw e;
   }
   entry.busy = true;
   if (!reused && found.closest && convo.length > 1)
-    log(dim(`  not continuing session ${short(found.closest.session.sessionId)}: ${found.reason}`));
+    log(dim(`  not continuing session ${short(found.closest.session.sessionId)}${key ? " (same conversation)" : ""}: ${found.reason}`));
+  // A new session for a keyed conversation replaces its older ones: those can't be continued any
+  // more (the client moved on, e.g. compacted), so don't keep them alive until the TTL.
+  if (key && !reused)
+    for (const old of [...entries]) {
+      if (old === entry || old.key !== key || old.busy) continue;
+      log(dim(`  dropping superseded session ${short(old.session.sessionId)} of the same conversation`));
+      dropEntry(old);
+    }
   entry.cur = newTotals();
   const sid = short(entry.session.sessionId);
   log(
     cyan("→"), `chat model=${model}`, effort ? `effort=${effort}` : "", fusionTier ? `fusion=${fusionTier}` : "", contextTier ? `context=${contextTier}` : "",
     `msgs=${body.messages.length} tools=${tools.length}${imageCount ? ` images=${imageCount}` : ""}${body.stream ? " stream" : ""}`,
     reused ? green(`session ${sid} (continued, +${toSend.length} msg)`) : yellow(`session ${sid} (new)`),
+    key ? dim(`key=${key.slice(0, 28)}`) : "",
   );
 
   let aborted = false;
@@ -766,7 +793,7 @@ const server = http.createServer(async (req, res) => {
     const path = new URL(req.url, "http://x").pathname.replace(/\/+$/, "");
     if (req.method === "GET" && path === "/v1/models") return await models(res);
     if (req.method === "GET" && path.startsWith("/v1/models/")) return await models(res, decodeURIComponent(path.slice(11)));
-    if (req.method === "GET" && path === "/v1/sessions") return json(res, 200, { object: "list", data: entries.map(sessionInfo) });
+    if (req.method === "GET" && path === "/v1/sessions") return json(res, 200, { object: "list", bridge_version: VERSION, data: entries.map(sessionInfo) });
     if (req.method === "GET" && path.startsWith("/v1/sessions/")) {
       const e = entries.find((x) => x.session.sessionId === path.slice(13));
       return e ? json(res, 200, { ...sessionInfo(e), runtime_model: await e.session.rpc.model.getCurrent() }) : err(res, 404, "Session not found");

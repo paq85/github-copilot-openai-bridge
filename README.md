@@ -167,6 +167,15 @@ Copilot sessions in memory and, per request:
    waits for it (up to `BUSY_WAIT_MS`) instead of forking.
 4. After the reply, records `history + assistant reply` for the next turn.
 
+A client can add a stable conversation id: `session_key` in the request body (or an
+`x-session-key` header). Requests with a key only continue sessions with the same key, so look-alike
+conversations (same system prompt and first messages) never share a Copilot session; when a keyed
+conversation can't be continued (the client compacted, edited its history or rebuilt its system
+prompt) the new session replaces the old one instead of keeping it until the TTL. The console says
+why a session wasn't continued, with the first differing characters of a changed system prompt or the
+tool call ids that differ. Requests without a key match on history alone, as before.
+`GET /v1/sessions` lists live sessions, their keys and the bridge version (`bridge_version`).
+
 Because the same session carries the whole conversation, Copilot's context and
 prompt cache are reused rather than rebuilt from a replayed transcript.
 

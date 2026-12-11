@@ -364,6 +364,36 @@ test("diverging history starts a new session instead of corrupting the old one",
   assert.notEqual(forked.sessionId, a.sessionId);
 });
 
+test("session_key keeps look-alike conversations apart and explains/supersedes changed ones", async () => {
+  const sys = { role: "system", content: "You are a terse assistant." };
+  const first = { role: "user", content: "Remember this word: LANTERN. Reply 'ok'." };
+  const keyed = (messages, key) => chat(messages, { session_key: key });
+  const tag = `test-${Date.now()}`;
+  // Same messages under two keys: two sessions, and each key continues its own.
+  const a1 = await keyed([sys, first], `${tag}-a`);
+  const b1 = await keyed([sys, first], `${tag}-b`);
+  assert.notEqual(a1.sessionId, b1.sessionId);
+  const a2 = await keyed(next([sys, first], a1, "What word? Reply with just the word."), `${tag}-a`);
+  const b2 = await keyed(next([sys, first], b1, "What word? Reply with just the word."), `${tag}-b`);
+  assert.equal(a2.sessionId, a1.sessionId);
+  assert.equal(b2.sessionId, b1.sessionId);
+  assert.equal(a2.reused, true);
+  assert.match(a2.content, /LANTERN/i);
+  // A request without a key never takes a keyed session, even with identical history.
+  const keyless = await chat(next([sys, first], a1, "What word? Reply with just the word."));
+  assert.notEqual(keyless.sessionId, a1.sessionId);
+  assert.notEqual(keyless.sessionId, b1.sessionId);
+  // Same key, changed system prompt (a client rebuilt it): a new session that replaces the old one.
+  const changed = await keyed([{ role: "system", content: "You are a very terse assistant." }, first], `${tag}-a`);
+  assert.equal(changed.reused, false);
+  assert.notEqual(changed.sessionId, a1.sessionId);
+  const list = await (await fetch(`${base}/sessions`)).json();
+  assert.match(list.bridge_version, /^\d+\.\d+\.\d+/);
+  const mine = list.data.filter((s) => s.session_key === `${tag}-a`);
+  assert.deepEqual(mine.map((s) => s.id), [changed.sessionId], "the old session of the same key must be dropped");
+  assert.ok(list.data.some((s) => s.id === b1.sessionId), "other keys are untouched");
+});
+
 test("concurrent conversations stay isolated", async () => {
   const mk = async (word) => {
     let msgs = [{ role: "user", content: `Remember the word ${word}. Reply 'ok'.` }];
