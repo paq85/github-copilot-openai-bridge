@@ -1,6 +1,7 @@
 import http from "node:http";
 import { randomUUID, createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { dirname } from "node:path";
 import { CopilotClient, approveAll, defineTool } from "@github/copilot-sdk";
 
 const VERSION = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
@@ -40,6 +41,7 @@ const SDK_COMPACTION = /^(1|true|yes|on)$/i.test(process.env.SDK_COMPACTION ?? "
 // What remains is the compaction the runtime forces once a prompt no longer fits; the bridge
 // aborts that turn and returns context_length_exceeded instead (see onCompactionStart).
 const INFINITE_SESSIONS_OFF = { enabled: false, backgroundCompactionThreshold: 1, bufferExhaustionThreshold: 1 };
+const USAGE_FILE = process.env.COPILOT_BRIDGE_USAGE_FILE;
 
 // ---------- logging ----------
 const tty = process.stdout.isTTY && !process.env.NO_COLOR;
@@ -49,6 +51,32 @@ const log = (...a) => console.log(dim(new Date().toISOString().slice(11, 23)), .
 const n = (x) => Math.round(x ?? 0).toLocaleString("en-US");
 const aiu = (x) => (x ?? 0).toFixed(4);
 const short = (id) => id.slice(0, 8);
+let usageFailureLogged = false;
+const safeErrorMessage = (message) => String(message).replace(/https?:\/\/[^\s"'<>]+/gi, "[url]").slice(0, 300);
+function usageFailure(error) {
+  if (usageFailureLogged) return;
+  usageFailureLogged = true;
+  log(red(`usage file write failed: ${error?.message ?? error}`));
+}
+function usageLog(event) {
+  if (!USAGE_FILE) return;
+  try {
+    mkdirSync(dirname(USAGE_FILE), { recursive: true });
+    appendFileSync(USAGE_FILE, `${JSON.stringify({ ts: new Date().toISOString(), bridge_version: VERSION, ...event })}\n`, "utf8");
+  } catch (e) {
+    usageFailure(e);
+  }
+}
+if (USAGE_FILE) {
+  try {
+    if (statSync(USAGE_FILE).size > 50 * 1024 * 1024) {
+      try { unlinkSync(`${USAGE_FILE}.1`); } catch (e) { if (e.code !== "ENOENT") throw e; }
+      renameSync(USAGE_FILE, `${USAGE_FILE}.1`);
+    }
+  } catch (e) {
+    if (e.code !== "ENOENT") usageFailure(e);
+  }
+}
 // A client's stable conversation id (Hermes sends its session id), as body `session_key` or header
 // `x-session-key`. Keyed requests only continue sessions with the same key, so conversations whose
 // first messages look alike never share a Copilot session and every mismatch is explained for the
@@ -267,10 +295,12 @@ function onCompactionStart(entry, d = {}) {
   if (SDK_COMPACTION) return log(dim(`  Copilot compacting session ${sid} (${d.execution ?? "?"}, ${size})`));
   if (d.execution === "background") {
     log(dim(`  cancelling Copilot's background compaction in session ${sid} (${size})`));
+    usageLog({ type: "compaction", kind: "background", model: entry.model, session_key: entry.key || null });
     entry.session.rpc.history.cancelBackgroundCompaction().catch((e) => log(red(`  cancel failed: ${e?.message ?? e}`)));
     return;
   }
   log(yellow(`  prompt exceeds the window in session ${sid} (${size}); stopping Copilot's compaction, the client compacts`));
+  usageLog({ type: "compaction", kind: "turn", model: entry.model, session_key: entry.key || null });
   emit(entry, { type: "error", error: Object.assign(new Error(
     `Request exceeds the model's prompt budget (${d.currentTokens} tokens; limit ${d.tokenLimit}). The bridge leaves compaction to the client.`,
   ), { status: 400 }) });
@@ -385,7 +415,17 @@ const json = (res, status, body, headers = {}) => {
   res.writeHead(status, { "content-type": "application/json", ...headers });
   res.end(JSON.stringify(body));
 };
-const err = (res, status, message, type = "invalid_request_error") => json(res, status, { error: { message, type } });
+const requestMeta = new WeakMap();
+const err = (res, status, message, type = "invalid_request_error") => {
+  const meta = requestMeta.get(res);
+  if (meta?.isChat) {
+    usageLog({
+      type: "error", model: meta.model, status, code: type, message: safeErrorMessage(message),
+      duration_ms: Date.now() - meta.started, session_key: meta.sessionKey || null,
+    });
+  }
+  return json(res, status, { error: { message, type } });
+};
 async function readBody(req) {
   let s = "";
   for await (const c of req) s += c;
@@ -542,9 +582,11 @@ function legacyModel(data, model) {
 async function chat(req, res) {
   const started = Date.now();
   const body = await readBody(req);
-  if (!Array.isArray(body.messages)) return err(res, 400, "'messages' is required");
   const model = body.model ?? DEFAULT_MODEL;
   const key = sessionKey(body.session_key ?? req.headers["x-session-key"]);
+  const meta = requestMeta.get(res);
+  if (meta) { meta.model = model; meta.sessionKey = key; }
+  if (!Array.isArray(body.messages)) return err(res, 400, "'messages' is required");
   const { system, convo } = splitMessages(body.messages);
   if (!convo.length) return err(res, 400, "at least one non-system message is required");
 
@@ -622,8 +664,13 @@ async function chat(req, res) {
     throw e;
   }
   entry.busy = true;
-  if (!reused && found.closest && convo.length > 1)
+  if (!reused && found.closest && convo.length > 1) {
     log(dim(`  not continuing session ${short(found.closest.session.sessionId)}${key ? " (same conversation)" : ""}: ${found.reason}`));
+    usageLog({
+      type: "session_break", reason: found.reason.replace(/\s*\([^)]*\)/g, "").slice(0, 200),
+      same_conversation: !!key, model, session_key: key || null,
+    });
+  }
   // A new session for a keyed conversation replaces its older ones: those can't be continued any
   // more (the client moved on, e.g. compacted), so don't keep them alive until the TTL.
   if (key && !reused)
@@ -764,6 +811,14 @@ async function chat(req, res) {
       ctx ? `| ctx ${n(ctx.currentTokens)}/${n(ctx.tokenLimit)} (${Math.round((ctx.currentTokens / ctx.tokenLimit) * 100)}%)` : "",
       `| session: ${entry.totals.requests} req, ${aiu(entry.totals.nano_aiu / 1e9)} AIU`,
     );
+    usageLog({
+      type: "request", model, actual_model: entry.actualModel ?? null, session: sid, session_key: entry.key || null,
+      reused, stream, finish_reason: finishReason, tool_calls: toolCalls?.length ?? 0, duration_ms: ms,
+      prompt_tokens: cur.prompt_tokens, completion_tokens: cur.completion_tokens, cached_tokens: cur.cached_tokens,
+      context_used: ctx?.currentTokens ?? null, context_limit: entry.context?.tokenLimit ?? null,
+      ai_units: cur.nano_aiu / 1e9, cost_multiplier: cur.cost_multiplier, messages_sent: toSend.length,
+      content_filter: !!filtered,
+    });
     if (filtered) {
       // The Copilot session now holds the synthetic message, which the client won't keep, so the
       // session can't be continued: drop it instead of leaving it to the idle timeout.
@@ -786,11 +841,14 @@ let lastRequest = Date.now(), inFlight = 0;
 const server = http.createServer(async (req, res) => {
   lastRequest = Date.now();
   inFlight++;
+  requestMeta.set(res, { started: Date.now(), isChat: false, model: null, sessionKey: "" });
   res.on("close", () => { inFlight--; lastRequest = Date.now(); });
   try {
+    const path = new URL(req.url, "http://x").pathname.replace(/\/+$/, "");
+    const meta = requestMeta.get(res);
+    if (meta) meta.isChat = req.method === "POST" && path === "/v1/chat/completions";
     if (API_KEY && req.headers.authorization !== `Bearer ${API_KEY}`) return err(res, 401, "Invalid API key");
     await clientReady;
-    const path = new URL(req.url, "http://x").pathname.replace(/\/+$/, "");
     if (req.method === "GET" && path === "/v1/models") return await models(res);
     if (req.method === "GET" && path.startsWith("/v1/models/")) return await models(res, decodeURIComponent(path.slice(11)));
     if (req.method === "GET" && path === "/v1/sessions") return json(res, 200, { object: "list", bridge_version: VERSION, data: entries.map(sessionInfo) });
@@ -811,6 +869,13 @@ const server = http.createServer(async (req, res) => {
       message = `This model's maximum context length is ${over[2]} tokens. However, your messages resulted in ${over[1]} tokens. Please reduce the length of the messages. (${message})`;
     }
     const error = { message, type: status ? "invalid_request_error" : "server_error", ...(code && { code }) };
+    const meta = requestMeta.get(res);
+    if (meta?.isChat) {
+      usageLog({
+        type: "error", model: meta.model, status: status ?? 500, code: code ?? error.type,
+        message: safeErrorMessage(message), duration_ms: Date.now() - meta.started, session_key: meta.sessionKey || null,
+      });
+    }
     if (!res.headersSent) json(res, status ?? 500, { error });
     // Mid-stream failure: send an SSE error event (OpenAI SDKs raise it) instead of a bare close.
     else if (res.writable) res.end(`data: ${JSON.stringify({ error })}\n\n`);

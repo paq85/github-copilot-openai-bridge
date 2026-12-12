@@ -147,8 +147,28 @@ Fusion tiers (see [Context windows of `auto` and Fusion](#context-windows-of-aut
 | `TURN_TIMEOUT_MS`| `600000`| Max time for one Copilot turn                 |
 | `EMIT_REASONING` | `1`     | Set `0` to hide model thinking (`reasoning_content`) |
 | `SDK_COMPACTION` | `0`     | Set `1` to let Copilot compact sessions itself (see [Context compaction](#context-compaction)) |
+| `COPILOT_BRIDGE_USAGE_FILE` | unset | Append request, error, session-break and compaction metadata as JSONL; unset disables usage logging |
 
 The server binds to `127.0.0.1` only.
+
+### Usage JSONL
+
+When `COPILOT_BRIDGE_USAGE_FILE` is set, the bridge appends one JSON object per event with an ISO
+UTC `ts`, `bridge_version` and `type`. It creates the parent directory as needed. If the file is
+over 50 MiB at startup, it replaces `<file>.1` with the previous file. A file write failure is
+logged once and never fails a request.
+
+- `request`: requested `model`, `actual_model`, short `session` id, `session_key`, `reused`,
+  `stream`, `finish_reason`, `tool_calls`, `duration_ms`, prompt/completion/cached token totals,
+  `context_used`, `context_limit`, `ai_units`, `cost_multiplier`, `messages_sent`, and
+  `content_filter`.
+- `error`: `model`, HTTP `status`, `code`, truncated `message`, `duration_ms`, and `session_key`.
+- `session_break`: short `reason`, `same_conversation`, `model`, and `session_key`.
+- `compaction`: `kind` (`background` or `turn`), `model`, and `session_key`, when the bridge cancels
+  or aborts Copilot compaction.
+
+The file contains operational metadata only: it does not record prompts, completions, or tool
+arguments/results.
 
 ## How session continuation works
 
