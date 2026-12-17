@@ -329,19 +329,19 @@ test("images are analysed (data URL and http URL) and stay in the same session",
 
 test("history-resending client continues one Copilot session and sends only new messages", async () => {
   const sys = { role: "system", content: "You are a terse assistant. Answer in as few words as possible." };
-  let msgs = [sys, { role: "user", content: "Remember this secret code word: ZEBRA-7731. Reply only 'ok'." }];
+  let msgs = [sys, { role: "user", content: "The label for our fictional exhibit is ZEBRA-7731. Reply only 'ok'." }];
   const t1 = await chat(msgs);
   assert.equal(t1.reused, false);
   assert.equal(t1.sent, 1);
 
-  msgs = next(msgs, t1, "What is the secret code word? Reply with just the word.");
+  msgs = next(msgs, t1, "What is the exhibit label? Reply with just the label.");
   const t2 = await chat(msgs);
   assert.equal(t2.reused, true, "turn 2 must reuse the session");
   assert.equal(t2.sessionId, t1.sessionId);
   assert.equal(t2.sent, 1, "only the new user message may be forwarded");
   assert.match(t2.content, /ZEBRA-7731/);
 
-  msgs = next(msgs, t2, "Repeat the code word once more, lowercase.");
+  msgs = next(msgs, t2, "Repeat the exhibit label once more, lowercase.");
   const t3 = await chat(msgs, { stream: true });
   assert.equal(t3.sessionId, t1.sessionId, "streaming turn must stay in the same session");
   assert.equal(t3.sent, 1);

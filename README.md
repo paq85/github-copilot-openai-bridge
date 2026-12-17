@@ -8,7 +8,10 @@ instead: one command, and it downloads, installs and runs a pinned release of th
 
 A small Node.js server that exposes your GitHub Copilot access through an
 OpenAI-compatible Chat Completions API, built on the
-[`@github/copilot-sdk`](https://github.com/github/copilot-sdk).
+[Microsoft Copilot SDK for Node.js](https://github.com/microsoft/copilot-sdk) (`@microsoft/copilot-sdk`).
+The SDK installs its platform runtime via npm. The bridge runs it as a child process over
+stdio by default to isolate native runtime crashes. To opt in to in-process hosting, set
+`COPILOT_SDK_DEFAULT_CONNECTION=inprocess`.
 
 It is designed for stateless, history-resending agent clients (such as Hermes
 Agent): each conversation is mapped onto **one continuing Copilot session**, so
@@ -16,7 +19,8 @@ context and the provider's **prompt cache** are preserved between turns.
 
 ## Requirements
 
-- Node.js 20.19+ (tested on 24)
+- Node.js 20.19 or later on Node 20, or Node.js 22.12 or later (Node 21 is not supported)
+- The SDK publishes runtimes for Windows, macOS and Linux on x64 and arm64
 - GitHub Copilot access, signed in via the Copilot CLI on this machine
 
 ## Quick start

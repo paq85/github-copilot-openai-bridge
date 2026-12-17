@@ -5,10 +5,10 @@ does and how it is used; this file covers how to change it.
 
 ## What lives here
 
-`github-copilot-openai-bridge`: an OpenAI-compatible API on top of `@github/copilot-sdk`.
+`github-copilot-openai-bridge`: an OpenAI-compatible API on top of `@microsoft/copilot-sdk`.
 
 - `server.mjs` — the whole bridge (single file, no build step).
-- `package.json`, `package-lock.json` — the only dependency is `@github/copilot-sdk`.
+- `package.json`, `package-lock.json` — the only dependency is `@microsoft/copilot-sdk`.
 - `acceptance.test.mjs`, `multi-session.test.mjs` — live tests (see below).
 - `run.cmd`, `run.ps1` — manual launchers.
 
@@ -45,10 +45,10 @@ The project follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MIN
 ## Testing
 
 - `npm test` runs `acceptance.test.mjs` and `multi-session.test.mjs` against the **live** Copilot
-  service. They need a signed-in Copilot CLI and use real quota, which is why CI only runs
-  `npm ci` and `node --check`.
-- The `multi-session.test.mjs` oversize-prompt check (expects a 400 for ~260k tokens to `auto`)
-  currently fails because `auto` accepts that prompt; it fails the same way on code that predates it.
+  service. They need a signed-in Copilot CLI and use real quota. CI runs `npm ci`, syntax checks,
+  and an unauthenticated runtime handshake on Windows, macOS, and Linux instead.
+- The `multi-session.test.mjs` overflow check uses a fixed model's default context tier.
+  Do not use Auto or Fusion for this check: their enforced limits can change with routing.
 - Run the tests relevant to a change before committing, and report failures plainly.
 
 ## Conventions and constraints

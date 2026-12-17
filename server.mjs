@@ -2,7 +2,7 @@ import http from "node:http";
 import { randomUUID, createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
-import { CopilotClient, approveAll, defineTool } from "@github/copilot-sdk";
+import { CopilotClient, RuntimeConnection, approveAll, defineTool } from "@microsoft/copilot-sdk";
 
 const VERSION = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
 const PORT = Number(process.env.PORT ?? 8787);
@@ -23,7 +23,7 @@ const TOOL_BATCH_MS = 250; // window to collect parallel tool calls from one ass
 const AUTO_CONTEXT_WINDOW = Number(process.env.AUTO_CONTEXT_WINDOW ?? 200_000);
 // Fusion tiers that accept the 1M context size, and the window advertised for it. Probed against
 // Copilot: `standard` took a 517k-token prompt with context_tier=long_context (the session limit
-// is 922k); `high` silently dropped the tier and rejected anything over 200k.
+// was 922k). Other tiers can route to different limits; do not infer long-tier support from one turn.
 const FUSION_LONG_CONTEXT_TIERS = (process.env.FUSION_LONG_CONTEXT_TIERS ?? "standard").split(",").map((t) => t.trim()).filter(Boolean);
 const FUSION_LONG_CONTEXT_WINDOW = Number(process.env.FUSION_LONG_CONTEXT_WINDOW ?? 900_000);
 // SSE headers are held back this long so early failures (e.g. prompt too long) still get a
@@ -83,7 +83,14 @@ if (USAGE_FILE) {
 // right session. Requests without one keep matching on history alone.
 const sessionKey = (v) => (typeof v === "string" ? v.trim().slice(0, 200) : "");
 
-const client = new CopilotClient();
+// SDK v2 needs an explicit mode; "coding-agent" keeps v1's defaults (signed-in Copilot user,
+// ~/.copilot state). The runtime runs as a child process over stdio, as in v1, so a native runtime
+// crash cannot take the HTTP server down with it. Setting the SDK's own
+// COPILOT_SDK_DEFAULT_CONNECTION (`inprocess` or `stdio`) selects the SDK default resolution instead.
+const client = new CopilotClient({
+  mode: "coding-agent",
+  runtime: process.env.COPILOT_SDK_DEFAULT_CONNECTION ? RuntimeConnection.forDefault() : RuntimeConnection.forSpawnedStdio(),
+});
 // Started after the port is bound (see bottom), so a second instance racing for the same port
 // exits immediately instead of spawning a Copilot runtime first.
 let clientReady;
@@ -327,6 +334,8 @@ function toolsFromRequest(entry, tools) {
         parameters: t.function.parameters ?? { type: "object", properties: {} },
         overridesBuiltInTool: true,
         skipPermission: true,
+        // The client sent these tools for this turn; never hide them behind Copilot's tool search.
+        defer: "never",
         handler: (args, inv) =>
           new Promise((resolve) => {
             const turn = entry.turn;
@@ -352,15 +361,13 @@ async function createEntry({ model, backendModel = model, system, opts, effort, 
   };
   entry.session = await client.createSession({
     model: backendModel,
-    streaming: true,
-    ...(effort && { reasoningEffort: effort }),
-    ...(contextTier && { contextTier }),
-    onPermissionRequest: approveAll,
-    tools: toolsFromRequest(entry, tools),
+    events: { streaming: true },
+    inference: { ...(effort && { reasoningEffort: effort }), ...(contextTier && { contextTier }) },
+    permissions: { onRequest: approveAll },
     // Only the client's own tools are exposed; Copilot's built-in shell/file tools stay off.
-    availableTools: ["custom:*"],
+    tools: { definitions: toolsFromRequest(entry, tools), availableTools: ["custom:*"] },
     ...(system && { systemMessage: { mode: "replace", content: system } }),
-    ...(!SDK_COMPACTION && { infiniteSessions: INFINITE_SESSIONS_OFF }),
+    ...(!SDK_COMPACTION && { state: { infiniteSessions: INFINITE_SESSIONS_OFF } }),
   });
   entry.session.on((e) => {
     if (e.type === "session.compaction_start") onCompactionStart(entry, e.data);
@@ -442,7 +449,7 @@ async function catalog() {
 }
 async function loadCatalog() {
   // Fusion/Auto tiers are only discoverable through a session, so use a throwaway one.
-  const [models, session] = await Promise.all([client.listModels(), client.createSession({ onPermissionRequest: approveAll })]);
+  const [models, session] = await Promise.all([client.listModels(), client.createSession({ permissions: { onRequest: approveAll } })]);
   let auto;
   try {
     auto = (await session.rpc.model.list()).auto;

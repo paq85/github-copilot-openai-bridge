@@ -37,9 +37,13 @@ async function convo(tag) {
 }
 // 2) three parallel conversations
 const res = await Promise.all(["A", "B", "C"].map(convo)); console.log(res.join("\n"));
-// 3) oversized prompt must be a real HTTP error, not an empty 200 stream. Fusion Standard now takes
-// ~1M on either tier, so use Fusion High, which still rejects prompts over 200k.
-const big = "word ".repeat(260_000);
-const o = await call([{ role: "user", content: big }], true, "fusion-high"); console.log("oversize:", o.status, String(o.body ?? o.error?.message).slice(0, 160));
+// 3) Oversized prompts must be a real HTTP error, not an empty 200 stream. Use a fixed
+// model's default tier: Fusion can route to backends with different prompt budgets.
+const overflowModel = "claude-haiku-5.5";
+const catalog = await (await fetch(`${base}/models`)).json();
+const limit = catalog.data.find((m) => m.id === overflowModel)?.context_length;
+assert.equal(limit, 100_000, "update the overflow fixture if Haiku's default tier changes");
+const big = "word ".repeat(120_000);
+const o = await call([{ role: "user", content: big }], true, overflowModel); console.log("oversize:", o.status, String(o.body ?? o.error?.message).slice(0, 160));
 assert.equal(o.status, 400); assert.match(o.body, /context_length_exceeded/);
 p1.kill(); console.log("ALL OK"); process.exit(0);

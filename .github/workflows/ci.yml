@@ -4,8 +4,13 @@ on:
   pull_request:
 jobs:
   check:
-    # Acceptance tests need a signed-in Copilot account, so CI only verifies install + syntax.
-    runs-on: ubuntu-latest
+    # Live acceptance tests need Copilot auth; the runtime handshake does not.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -14,3 +19,10 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node --check server.mjs && node --check acceptance.test.mjs && node --check multi-session.test.mjs
+      - name: Start and stop bundled Copilot runtime
+        shell: bash
+        run: >-
+          node --input-type=module -e
+          'import { CopilotClient, RuntimeConnection } from "@microsoft/copilot-sdk";
+          const client = new CopilotClient({ mode: "coding-agent", github: { useLoggedInUser: false }, runtime: RuntimeConnection.forSpawnedStdio() });
+          try { await client.start(); await client.ping(); } finally { await client.stop(); }'

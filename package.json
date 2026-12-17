@@ -1,6 +1,6 @@
 {
   "name": "github-copilot-openai-bridge",
-  "version": "1.7.0",
+  "version": "2.0.0",
   "private": true,
   "description": "OpenAI-compatible API on top of GitHub Copilot (copilot-sdk) with session continuation, prompt caching, tools, vision, reasoning and cost reporting",
   "type": "module",
@@ -10,7 +10,7 @@
     "start": "node server.mjs"
   },
   "engines": {
-    "node": ">=20.19"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "keywords": [
     "github-copilot",
@@ -22,6 +22,6 @@
   "author": "paq85",
   "license": "UNLICENSED",
   "dependencies": {
-    "@github/copilot-sdk": "^1.0.34"
+    "@microsoft/copilot-sdk": "2.0.15"
   }
 }
