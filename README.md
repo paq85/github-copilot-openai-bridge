@@ -6,9 +6,12 @@ Using [Hermes Agent](https://github.com/NousResearch/hermes-agent)? Install the
 [`hermes-plugin-github-copilot`](https://github.com/paq85/hermes-plugin-github-copilot) plugin
 instead: one command, and it downloads, installs and runs a pinned release of this bridge for you.
 
-A small Node.js server that exposes your GitHub Copilot access through an
-OpenAI-compatible Chat Completions API, built on the
+A small Node.js server that exposes your GitHub Copilot access through
+OpenAI-compatible APIs for chat completions and image generation, built on the
 [Microsoft Copilot SDK for Node.js](https://github.com/microsoft/copilot-sdk) (`@microsoft/copilot-sdk`).
+[Image generation](#image-generation) uses Copilot's native image tool and requires
+an eligible, signed-in Copilot account.
+
 The SDK installs its platform runtime via npm. The bridge runs it as a child process over
 stdio by default to isolate native runtime crashes. To opt in to in-process hosting, set
 `COPILOT_SDK_DEFAULT_CONNECTION=inprocess`.
@@ -57,6 +60,70 @@ print(client.chat.completions.create(model="auto",
 | GET    | `/v1/models`           | Rich model catalog (see below)                     |
 | GET    | `/v1/models/{id}`      | A single model entry                               |
 | POST   | `/v1/chat/completions` | `model`, `messages`, `stream`, `stream_options.include_usage`, `reasoning_effort`, `fusion_tier`, `context_tier` |
+| POST   | `/v1/images/generations` | Generate one PNG with Copilot's native image tool |
+
+### Image generation
+
+```bash
+curl --fail-with-body http://127.0.0.1:8787/v1/images/generations \
+  -H 'content-type: application/json' \
+  -d '{"prompt":"A watercolor fox in a misty pine forest"}'
+```
+
+The response contains `created` (Unix seconds) and one `data` entry with `b64_json`
+(the PNG as base64). Send a non-blank `prompt` of at most 4,000 UTF-16 code units.
+Optionally send `n: 1` or `response_format: "b64_json"`. Other fields, including
+model, size, URL output, attachments, and streaming options, are not supported.
+The request body is capped at 16 KiB. PNG output is capped at 20 MiB before base64
+encoding, 8,192 pixels per side, 16,777,216 pixels total, and 64 MiB of inflated
+scanlines. The bridge checks chunk checksums and decodes pixel data; it does not
+decode ancillary metadata.
+
+If `BRIDGE_API_KEY` is configured, send the same bearer as for chat. With no key,
+this remains an unauthenticated loopback API and the image route accepts only a
+`127.0.0.1` or `localhost` Host header. The route requires `application/json`,
+not browser simple POST media types. These checks are not authentication: local
+callers can spend Copilot quota if no key is set. Configure a key for shared use.
+
+Each request uses its own temporary, non-continuing Copilot session and child
+runtime, even when chat uses in-process hosting. It can approve just one call to
+Copilot's native image tool. The bridge disables image-file saving, returns only
+the validated bytes from the tool result, and never retries a generation. The
+child gets only selected environment variables for startup and Copilot/GitHub
+sign-in (including relevant path, proxy, and certificate settings); it never
+receives `BRIDGE_API_KEY`. If using `gh` sign-in, `gh` must be on the bridge
+process's `PATH` and signed in as the same user.
+
+Only one image request may be active at a time (`429` when busy). Body upload
+has a 15-second deadline. After the body is validated, `TURN_TIMEOUT_MS` (capped
+at 10 minutes) covers workspace setup, SDK startup, sign-in check, session
+creation, generation, and any cleanup still awaited before replying. If that
+timer expires, the bridge returns `504` even if cleanup is still running. Response
+flush has a separate 30-second deadline. A client disconnect, shutdown, or
+request deadline requests cancellation; Copilot may already have charged quota.
+
+Cleanup is complete only after the bridge stops the owned child and removes the
+temporary session directory, if created. Chat uses a separate runtime and is
+not restarted by image cleanup. If either cleanup step fails or is still pending
+at the 11-second cleanup deadline, new image requests get `503`. Pending cleanup
+that later succeeds restores image service once the original response has finished
+or closed. `502` can indicate a signed-out runtime, a generation or cleanup
+failure, or no valid image.
+
+A terminal cleanup failure is not retried, and the image endpoint stays
+unavailable until the bridge process exits. If child exit was confirmed and only
+directory removal failed, the bridge can still shut down under `IDLE_EXIT_MS`
+once idle. Pending cleanup or an unconfirmed child stop prevents idle shutdown.
+A new process starts with a fresh image slot and no previous chat sessions; it
+does not retry the failed request or remove leftover `copilot-bridge-image-*`
+directories. If child exit was not confirmed, verify the old child has stopped
+before restarting. Remove any leftover workspace from the system temp directory
+only after confirming the associated child has exited.
+
+**SDK logging limitation:** SDK 2.0.15 forwards runtime stderr directly to bridge
+stderr, which may contain raw provider diagnostics. Its public spawned-stdio
+options expose no stderr sink, and its log level does not filter this forwarding.
+Treat bridge stderr as sensitive.
 
 ### Model catalog
 
@@ -392,9 +459,11 @@ The server logs one line per request and one per response (colored on a TTY;
 It shows whether a session was continued or new, tools offered, tokens in/out,
 cache hits, cost, context fill and running session totals.
 
-## Acceptance tests
+## Tests
 
-Live tests run against the real Copilot runtime, acting as a history-resending
+`npm run test:images` runs offline image endpoint fixtures without Copilot
+credentials or quota. The live acceptance tests run against the real Copilot
+runtime, acting as a history-resending
 agent:
 
 ```bash
@@ -414,12 +483,13 @@ concurrent conversations stay isolated; and continued turns report
   [Context windows of `auto` and Fusion](#context-windows-of-auto-and-fusion).
 - Images in tool-result messages are not forwarded.
 - Sessions live in memory and are lost on restart.
-- Copilot sessions auto-approve their own tool permissions.
+- Chat Copilot sessions auto-approve their own tool permissions; image sessions do not.
 - Intended for local, single-user use.
 
 ## Files
 
 - `server.mjs` — the bridge (single file, no build step)
 - `acceptance.test.mjs`, `multi-session.test.mjs` — live tests
+- `images.test.mjs` — offline image endpoint tests
 - `run.cmd`, `run.ps1` — launchers
 - `AGENTS.md` — guidance for coding agents, including the versioning and release rules

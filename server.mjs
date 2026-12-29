@@ -1,7 +1,10 @@
 import http from "node:http";
 import { randomUUID, createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
-import { dirname } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import * as zlib from "node:zlib";
 import { CopilotClient, RuntimeConnection, approveAll, defineTool } from "@microsoft/copilot-sdk";
 
 const VERSION = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
@@ -439,6 +442,377 @@ async function readBody(req) {
   return s ? JSON.parse(s) : {};
 }
 
+// ---------- native image generation (one-shot, never shared with chat) ----------
+// Node 20 has no zlib.crc32. Use the native function when available.
+const crc32 = zlib.crc32 ?? (() => {
+  const table = Uint32Array.from({ length: 256 }, (_, value) => {
+    for (let bit = 0; bit < 8; bit++) value = (value >>> 1) ^ (-(value & 1) & 0xedb88320);
+    return value;
+  });
+  return (bytes) => {
+    let value = -1;
+    for (const byte of bytes) value = (value >>> 8) ^ table[(value ^ byte) & 255];
+    return (value ^ -1) >>> 0;
+  };
+})();
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const PNG_MAX_PIXELS = 16 * 1024 * 1024;
+const PNG_MAX_SCANLINE_BYTES = 64 * 1024 * 1024;
+const PNG_FORMATS = new Map([[0, [1, 1, 2, 4, 8, 16]], [2, [3, 8, 16]], [3, [1, 1, 2, 4, 8]],
+  [4, [2, 8, 16]], [6, [4, 8, 16]]]); // channels followed by permitted bit depths
+const ADAM7 = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]];
+
+function paeth(left, above, upperLeft) {
+  const a = Math.abs(above - upperLeft), b = Math.abs(left - upperLeft), c = Math.abs(left + above - 2 * upperLeft);
+  return a <= b && a <= c ? left : b <= c ? above : upperLeft;
+}
+
+function validPng(bytes) {
+  if (bytes.length < 45 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE) ||
+      bytes.readUInt32BE(8) !== 13 || bytes.toString("latin1", 12, 16) !== "IHDR") return false;
+  const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
+  const [depth, color, compression, filterMethod, interlace] = bytes.subarray(24, 29);
+  const format = PNG_FORMATS.get(color);
+  if (!width || !height || width > 8192 || height > 8192 || width * height > PNG_MAX_PIXELS ||
+      !format?.slice(1).includes(depth) || compression !== 0 || filterMethod !== 0 || interlace > 1) return false;
+  const bitsPerPixel = format[0] * depth, stride = Math.ceil(bitsPerPixel / 8);
+  const passes = [];
+  let expected = 0;
+  for (const [x, y, dx, dy] of interlace ? ADAM7 : [[0, 0, 1, 1]]) {
+    const w = Math.ceil((width - x) / dx), h = Math.ceil((height - y) / dy);
+    if (w <= 0 || h <= 0) continue;
+    const rowBytes = Math.ceil(w * bitsPerPixel / 8);
+    passes.push({ w, h, rowBytes });
+    expected += h * (1 + rowBytes);
+  }
+  if (expected > PNG_MAX_SCANLINE_BYTES) return false;
+
+  let paletteSize = 0, transparency = false, compressed, length = 0;
+  let copying = false, hasData = false, afterData = false, ended = false;
+  for (let offset = 8; offset + 12 <= bytes.length;) {
+    const size = bytes.readUInt32BE(offset), start = offset + 8, end = start + size;
+    if (end + 4 > bytes.length) return false;
+    const type = bytes.toString("latin1", offset + 4, start);
+    if (!/^[A-Za-z]{2}[A-Z][A-Za-z]$/.test(type) || crc32(bytes.subarray(offset + 4, end)) !== bytes.readUInt32BE(end)) return false;
+    if (hasData && type !== "IDAT") afterData = true;
+    if (type === "IHDR") {
+      if (offset !== 8) return false;
+    } else if (type === "PLTE") {
+      if (hasData || paletteSize || transparency || color === 0 || color === 4 || !size || size % 3 || size > 768 ||
+          (color === 3 && size / 3 > 2 ** depth)) return false;
+      paletteSize = size / 3;
+    } else if (type === "tRNS") {
+      if (hasData || transparency || !(color === 0 && size === 2 || color === 2 && size === 6 ||
+          color === 3 && size > 0 && size <= paletteSize)) return false;
+      transparency = true;
+    } else if (type === "IDAT") {
+      if (afterData || (color === 3 && !paletteSize)) return false;
+      hasData = true;
+      if (size) {
+        if (!compressed) compressed = bytes.subarray(start, end);
+        else {
+          // Never allocate an object for each IDAT; a PNG can contain many tiny chunks.
+          if (!copying) {
+            const first = compressed;
+            compressed = Buffer.allocUnsafe(bytes.length);
+            first.copy(compressed);
+            copying = true;
+          }
+          bytes.copy(compressed, length, start, end);
+        }
+        length += size;
+      }
+    } else if (type === "IEND") {
+      if (size || end + 4 !== bytes.length) return false;
+      ended = true;
+      break;
+    } else if (type[0] < "a") return false; // unknown critical chunk; ancillary metadata is not decoded
+    offset = end + 4;
+  }
+  if (!ended || !length) return false;
+
+  let raw;
+  try {
+    const { buffer, engine } = zlib.inflateSync(compressed.subarray(0, length), { maxOutputLength: expected, info: true });
+    if (buffer.length !== expected || engine.bytesWritten !== length) return false;
+    raw = buffer;
+  } catch { return false; }
+  // Reconstruct scanlines in place. Each Adam7 pass has its own previous row.
+  let offset = 0;
+  for (const { w, h, rowBytes } of passes) {
+    for (let row = 0; row < h; row++) {
+      const filter = raw[offset++];
+      if (filter > 4) return false;
+      if (filter) {
+        const previous = offset - rowBytes - 1;
+        for (let i = 0; i < rowBytes; i++) {
+          const left = i >= stride ? raw[offset + i - stride] : 0;
+          const above = row ? raw[previous + i] : 0;
+          const upperLeft = row && i >= stride ? raw[previous + i - stride] : 0;
+          raw[offset + i] += filter === 1 ? left : filter === 2 ? above :
+            filter === 3 ? (left + above) >>> 1 : paeth(left, above, upperLeft);
+        }
+      }
+      if (color === 3) {
+        const mask = (1 << depth) - 1;
+        for (let i = 0; i < w; i++) {
+          const bit = i * depth;
+          if (((raw[offset + (bit >>> 3)] >>> (8 - depth - (bit & 7))) & mask) >= paletteSize) return false;
+        }
+      }
+      offset += rowBytes;
+    }
+  }
+  return true;
+}
+const IMAGE_TOOL = "image_generation";
+const IMAGE_BODY_LIMIT = 16 * 1024;
+const IMAGE_BODY_TIMEOUT_MS = 15_000;
+const IMAGE_WRITE_TIMEOUT_MS = 30_000;
+const IMAGE_PROMPT_LIMIT = 4000;
+const IMAGE_TIMEOUT_MS = Number.isSafeInteger(TURN_TIMEOUT_MS) && TURN_TIMEOUT_MS > 0
+  ? Math.min(TURN_TIMEOUT_MS, 600_000) : 600_000;
+const IMAGE_CLEANUP_GRACE_MS = 750;
+// The pinned SDK gives a killed child up to 10 seconds to exit.
+const IMAGE_STOP_DEADLINE_MS = 11_000;
+class ImageRuntimeSignedOut extends Error {}
+let activeImage;
+
+async function withinImageCleanup(work, ms) {
+  let timer;
+  try {
+    return await Promise.race([work, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Image cleanup deadline exceeded")), ms);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function releaseImage(job) {
+  if (activeImage === job && job.responseDone && job.cleanupConfirmed) activeImage = undefined;
+}
+
+function imagePayload(result) {
+  const contents = result?.contents;
+  if (!Array.isArray(contents)) return;
+  let image;
+  for (const part of contents) {
+    if (part?.type !== "image") continue;
+    if (image) return;
+    image = part;
+  }
+  if (!image) return;
+  const { mimeType, data } = image;
+  if (mimeType !== "image/png" || typeof data !== "string" || data.length > 4 * Math.ceil(MAX_IMAGE_BYTES / 3)) return;
+  const bytes = Buffer.from(data, "base64");
+  if (bytes.length > MAX_IMAGE_BYTES || bytes.toString("base64") !== data || !validPng(bytes)) return;
+  return data;
+}
+
+// The image runtime gets only what it needs to start and sign in to Copilot: never the bridge's
+// bearer key or whatever else the launching process happens to carry. Names match case-insensitively.
+const IMAGE_ENV = /^(PATH|PATHEXT|HOME|HOMEDRIVE|HOMEPATH|USERPROFILE|APPDATA|LOCALAPPDATA|PROGRAMDATA|SYSTEMROOT|WINDIR|COMSPEC|TMPDIR|TEMP|TMP|LANG|LC_[A-Z]+|XDG_CONFIG_HOME|XDG_CACHE_HOME|XDG_DATA_HOME|DBUS_SESSION_BUS_ADDRESS|NO_COLOR|NO_PROXY|HTTPS?_PROXY|ALL_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|SSL_CERT_DIR|COPILOT_HOME|COPILOT_CLI_PATH|COPILOT_GH_HOST|COPILOT_GITHUB_TOKEN|GH_TOKEN|GITHUB_TOKEN|GH_HOST|GH_CONFIG_DIR)$/i;
+const imageRuntimeEnv = () => Object.fromEntries(Object.keys(process.env)
+  .filter((name) => IMAGE_ENV.test(name)).map((name) => [name, process.env[name]]));
+
+async function runImageSession(job, prompt, cancelled) {
+  const { signal } = job.controller;
+  let workspace, imageClient, startup, session, unsubscribe;
+  let startedId, approvedId, result, completed, turnDone = false, acceptingTools = false;
+  try {
+    workspace = await mkdtemp(join(tmpdir(), "copilot-bridge-image-"));
+    signal.throwIfAborted();
+    // Own a killable runtime for this one-shot session; never reset the chat SDK client.
+    imageClient = new CopilotClient({ mode: "coding-agent", runtime: RuntimeConnection.forSpawnedStdio({ env: imageRuntimeEnv() }) });
+    startup = imageClient.start().finally(() => { startup = undefined; });
+    await Promise.race([startup, cancelled]);
+    signal.throwIfAborted();
+    const { isAuthenticated } = await Promise.race([imageClient.getAuthStatus(), cancelled]);
+    if (!isAuthenticated) throw new ImageRuntimeSignedOut();
+    signal.throwIfAborted();
+    session = await Promise.race([imageClient.createSession({
+      model: "auto", workingDirectory: workspace, configDirectory: workspace,
+      enableConfigDiscovery: false,
+      instructions: { skipCustomInstructions: true },
+      extensions: { enabled: false }, skills: { enabled: false },
+      git: { enableHostGitOperations: false },
+      hooks: { enableHostHooks: false, enableRepositoryHooks: false, directories: [] },
+      state: { infiniteSessions: INFINITE_SESSIONS_OFF, memory: { enabled: false }, skipEmbeddingRetrieval: true,
+        enableCrossSessionStore: false, maxImagesRetained: 1 },
+      tools: { availableTools: [`builtin:${IMAGE_TOOL}`], imageGeneration: { enabled: true, saveToDisk: false } },
+      permissions: { onRequest: ({ kind, toolName, toolCallId, args }) => {
+        if (!acceptingTools || signal.aborted || kind !== "custom-tool" || toolName !== IMAGE_TOOL || !startedId || toolCallId !== startedId || approvedId ||
+            !args || Object.keys(args).length !== 1 || typeof args.prompt !== "string" || !args.prompt.trim() || args.prompt.length > IMAGE_PROMPT_LIMIT) {
+          return { kind: "reject" };
+        }
+        approvedId = toolCallId;
+        return { kind: "approved" };
+      } },
+    }), cancelled]);
+    signal.throwIfAborted();
+    unsubscribe = session.on(({ type, data }) => {
+      if (type === "tool.execution_start" && data?.toolName === IMAGE_TOOL && !startedId && typeof data.toolCallId === "string") {
+        startedId = data.toolCallId;
+      } else if (type === "tool.execution_complete" && approvedId && data?.toolCallId === approvedId && !completed) {
+        completed = true;
+        if (data.success === true) result = data.result;
+      }
+    });
+    acceptingTools = true;
+    await Promise.race([cancelled, session.sendAndWait({
+      prompt: `Use your native Copilot image generation tool exactly once to render the following image description. Generate one image, not a text description. Do not use any other tool or write any file.\n\nImage description:\n${prompt}`,
+    }, IMAGE_TIMEOUT_MS + 1000)]);
+    turnDone = true;
+    return imagePayload(result);
+  } finally {
+    acceptingTools = false;
+    let escalated = false;
+    const cleanup = (async () => {
+      if (session) {
+        await withinImageCleanup((async () => {
+          unsubscribe?.();
+          if (!turnDone) await session.abort();
+          // Do not issue another RPC after a stalled abort has passed the grace period.
+          if (!escalated) await session.disconnect();
+        })(), IMAGE_CLEANUP_GRACE_MS).catch(() => { escalated = true; });
+      }
+      if (imageClient) {
+        if (startup) {
+          // A pending SDK start can still be resolving the binary path when first stopped.
+          // Stop immediately, then confirm again after startup can no longer spawn a child.
+          await Promise.allSettled([startup, imageClient.forceStop()]);
+        }
+        await imageClient.forceStop();
+      }
+      if (workspace) {
+        try {
+          await rm(workspace, { recursive: true, force: true });
+        } catch (error) {
+          // No child can still be running here. Keep the image slot quarantined, but
+          // this terminal failure need not keep an otherwise idle bridge alive.
+          job.workspaceRemovalFailed = true;
+          throw error;
+        }
+      }
+      job.cleanupConfirmed = true;
+      releaseImage(job);
+    });
+    try {
+      await withinImageCleanup(cleanup(), IMAGE_STOP_DEADLINE_MS);
+    } catch (error) {
+      if (!job.cleanupConfirmed) {
+        // Both runtime stop and workspace removal must succeed. Pending cleanup can
+        // still finish after the deadline; a rejected cleanup requires restart.
+        job.unavailable = true;
+        log(yellow("Image runtime cleanup could not be confirmed"));
+      }
+      throw error;
+    }
+  }
+}
+
+async function readImageBody(req) {
+  let bytes = 0;
+  const chunks = [];
+  // Leave the socket open long enough to reply with 413 instead of resetting it.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    bytes += chunk.length;
+    if (bytes > IMAGE_BODY_LIMIT) throw new RangeError("Image request body is too large");
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+async function generateImage(req, res) {
+  const reject = (status, message, type) => {
+    // Never drain an unbounded upload after rejecting it.
+    if (!req.readableEnded) res.setHeader("connection", "close");
+    return err(res, status, message, type);
+  };
+  if (stopping) return reject(503, "Bridge is stopping", "server_error");
+  if (activeImage?.unavailable) return reject(503, "Image runtime is unavailable", "server_error");
+  if (activeImage) return reject(429, "An image generation request is already in progress");
+  // Preserve the optional bridge bearer. Require JSON to prevent browser simple POSTs and,
+  // in unauthenticated mode, a loopback Host to reject DNS rebinding to the listener.
+  if (!API_KEY && !/^(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?$/i.test(req.headers.host ?? "")) {
+    return reject(403, "Image generation requires a loopback Host when no bridge API key is configured");
+  }
+  if (!/^application\/json(?:\s*;|\s*$)/i.test(req.headers["content-type"] ?? "")) {
+    return reject(415, "Image generation requires application/json");
+  }
+  if (Number(req.headers["content-length"]) > IMAGE_BODY_LIMIT) {
+    return reject(413, "Image request body is too large");
+  }
+  if (res.destroyed || req.socket.destroyed) return;
+
+  const controller = new AbortController();
+  const { signal } = controller;
+  const cancelled = new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  // A single independent slot covers the inbound body, SDK/temporary workspace cleanup, and outbound flush.
+  const job = activeImage = { controller, cleanupConfirmed: true, responseDone: false };
+  let timer = setTimeout(() => controller.abort("body_timeout"), IMAGE_BODY_TIMEOUT_MS);
+  let writeTimer;
+  const onResponseDone = () => {
+    res.off("finish", onResponseDone);
+    res.off("close", onResponseDone);
+    req.socket.off("close", onResponseDone);
+    clearTimeout(writeTimer);
+    if (!res.writableFinished) controller.abort("client_closed");
+    job.responseDone = true;
+    releaseImage(job);
+  };
+  res.once("finish", onResponseDone);
+  res.once("close", onResponseDone);
+  // Node may omit response close for queued HTTP/1.1 responses.
+  req.socket.once("close", onResponseDone);
+  try {
+    let body;
+    try {
+      body = await Promise.race([readImageBody(req), cancelled]);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      if (res.destroyed || req.socket.destroyed) return;
+      if (error instanceof RangeError) return reject(413, "Image request body is too large");
+      return reject(400, "Expected a JSON request body");
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body) ||
+        Object.keys(body).some((key) => key !== "prompt" && key !== "n" && key !== "response_format") ||
+        (Object.hasOwn(body, "n") && body.n !== 1) ||
+        (Object.hasOwn(body, "response_format") && body.response_format !== "b64_json")) {
+      return reject(400, "Only prompt, n=1 and response_format=b64_json are supported");
+    }
+    const { prompt } = body;
+    if (typeof prompt !== "string" || !prompt.trim() || prompt.length > IMAGE_PROMPT_LIMIT) {
+      return reject(400, `A non-empty prompt of at most ${IMAGE_PROMPT_LIMIT} UTF-16 code units is required`);
+    }
+    signal.throwIfAborted();
+    if (res.destroyed || req.socket.destroyed) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort("timeout"), IMAGE_TIMEOUT_MS);
+    job.cleanupConfirmed = false;
+    const work = job.work = runImageSession(job, prompt, cancelled);
+    const output = await Promise.race([work, cancelled]);
+    if (res.destroyed || req.socket.destroyed) return;
+    if (!output) return reject(502, "Copilot did not return a valid generated image", "server_error");
+    return json(res, 200, { created: Math.floor(Date.now() / 1000), data: [{ b64_json: output }] }, { "cache-control": "no-store" });
+  } catch (error) {
+    if (res.destroyed || req.socket.destroyed || signal.reason === "client_closed") return;
+    if (signal.reason === "shutdown") return reject(503, "Bridge is stopping", "server_error");
+    if (signal.reason === "body_timeout") return reject(408, "Image request body timed out");
+    if (signal.reason === "timeout") return reject(504, "Copilot image generation timed out", "server_error");
+    if (error instanceof ImageRuntimeSignedOut) {
+      return reject(502, "Copilot SDK runtime is not signed in; check the bridge process credentials and PATH", "server_error");
+    }
+    return reject(502, "Copilot image generation failed", "server_error");
+  } finally {
+    clearTimeout(timer);
+    if (!job.responseDone) {
+      writeTimer = setTimeout(() => req.socket.destroy(), IMAGE_WRITE_TIMEOUT_MS).unref();
+    }
+  }
+}
+
 // ---------- model catalog ----------
 let catalogCache, catalogPending;
 async function catalog() {
@@ -845,16 +1219,32 @@ async function chat(req, res) {
 }
 
 let lastRequest = Date.now(), inFlight = 0;
+const responsesBySocket = new WeakMap();
 const server = http.createServer(async (req, res) => {
   lastRequest = Date.now();
   inFlight++;
+  const pending = responsesBySocket.get(req.socket);
+  const onResponseDone = () => {
+    if (!pending.delete(onResponseDone)) return;
+    res.off("finish", onResponseDone);
+    res.off("close", onResponseDone);
+    inFlight--;
+    lastRequest = Date.now();
+  };
+  pending.add(onResponseDone);
+  res.once("finish", onResponseDone);
+  res.once("close", onResponseDone);
   requestMeta.set(res, { started: Date.now(), isChat: false, model: null, sessionKey: "" });
-  res.on("close", () => { inFlight--; lastRequest = Date.now(); });
   try {
     const path = new URL(req.url, "http://x").pathname.replace(/\/+$/, "");
     const meta = requestMeta.get(res);
     if (meta) meta.isChat = req.method === "POST" && path === "/v1/chat/completions";
-    if (API_KEY && req.headers.authorization !== `Bearer ${API_KEY}`) return err(res, 401, "Invalid API key");
+    const isImage = req.method === "POST" && path === "/v1/images/generations";
+    if (API_KEY && req.headers.authorization !== `Bearer ${API_KEY}`) {
+      if (isImage) res.setHeader("connection", "close");
+      return err(res, 401, "Invalid API key");
+    }
+    if (isImage) return await generateImage(req, res);
     await clientReady;
     if (req.method === "GET" && path === "/v1/models") return await models(res);
     if (req.method === "GET" && path.startsWith("/v1/models/")) return await models(res, decodeURIComponent(path.slice(11)));
@@ -889,6 +1279,12 @@ const server = http.createServer(async (req, res) => {
     else res.end();
   }
 });
+// Older Node versions can omit response "close" for a queued HTTP/1.1 response.
+server.on("connection", (socket) => {
+  const pending = new Set();
+  responsesBySocket.set(socket, pending);
+  socket.once("close", () => { for (const complete of pending) complete(); });
+});
 server.on("error", (e) => {
   // Another bridge instance (e.g. started by a parallel Hermes process) already owns the port.
   if (e.code === "EADDRINUSE") { console.error(`port ${PORT} already in use; another bridge is serving it`); process.exit(3); }
@@ -899,11 +1295,17 @@ server.listen(PORT, "127.0.0.1", function () {
   clientReady.then(() => {
     console.log(`OpenAI-compatible API on http://127.0.0.1:${this.address().port}/v1`);
     log(dim("session lifecycle, tokens, cache hits, cost (AIU) and context usage are logged per request"));
-  }, (e) => { console.error(`Copilot client failed to start: ${e?.message ?? e}`); process.exit(1); });
+  }, (e) => {
+    if (stopping) return;
+    console.error(`Copilot client failed to start: ${e?.message ?? e}`);
+    if (activeImage) shutdown("Chat startup failure", 1);
+    else process.exit(1);
+  });
 });
 if (IDLE_EXIT_MS > 0) {
   setInterval(() => {
-    if (inFlight === 0 && !entries.some((e) => e.busy) && Date.now() - lastRequest > IDLE_EXIT_MS) {
+    const imageIdle = !activeImage || (activeImage.responseDone && activeImage.workspaceRemovalFailed);
+    if (inFlight === 0 && imageIdle && !entries.some((e) => e.busy) && Date.now() - lastRequest > IDLE_EXIT_MS) {
       log(yellow(`idle for ${Math.round(IDLE_EXIT_MS / 60000)} min, exiting`));
       shutdown("idle");
     }
@@ -913,11 +1315,23 @@ if (IDLE_EXIT_MS > 0) {
 // Graceful stop, but never hang: client.stop() can block on sessions parked waiting for tool
 // results, so cap it at 3 s. A second Ctrl+C exits immediately.
 let stopping = false;
-const shutdown = (sig) => {
+const shutdown = (sig, exitCode = 0) => {
   if (stopping) process.exit(130);
   stopping = true;
   log(yellow(`${sig} received, stopping (press Ctrl+C again to force)…`));
-  setTimeout(() => process.exit(0), 3000).unref();
-  client.stop().catch(() => {}).finally(() => process.exit(0));
+  const image = activeImage;
+  if (image) {
+    server.close();
+    image.controller.abort("shutdown");
+  }
+  const chatStopped = client.stop().catch(() => {});
+  if (!image) {
+    setTimeout(() => process.exit(exitCode), 3000).unref();
+    chatStopped.finally(() => process.exit(exitCode));
+    return;
+  }
+  const chatDrain = withinImageCleanup(chatStopped, 3000);
+  setTimeout(() => process.exit(exitCode), IMAGE_STOP_DEADLINE_MS + 1000);
+  Promise.allSettled([image.work, chatDrain]).then(() => process.exit(exitCode));
 };
 for (const sig of ["SIGINT", "SIGTERM", "SIGBREAK"]) process.on(sig, () => shutdown(sig));
